@@ -135,6 +135,493 @@ final class FixedOffsetCaptures {
   @SuppressWarnings("ArrayRecordComponent")
   private record Table(int[] offsets, int minSpan) {}
 
+  /** Per-branch fixed-offset capture table for the subset of user registers in one branch. */
+  // Internal analysis carrier; array value semantics are not used and arrays are never mutated.
+  @SuppressWarnings("ArrayRecordComponent")
+  record BranchOffsets(
+      int[] regs, int[] utf16Offsets, int utf16MinSpan, int[] utf8Offsets, int utf8MinSpan) {}
+
+  /**
+   * Runs the fixed-offset capture analysis over a single compiled branch slice {@code [loInst,
+   * hiInst]} of {@code prog}, starting at {@code branchStart} and terminating at {@code
+   * branchMatchInst}. Only user capture registers appearing inside the live slice are analyzed and
+   * returned; all other registers of {@code prog} do not participate when this branch wins.
+   *
+   * <p>Returns {@code null} if the branch exceeds the slice budget, has cyclic/duplicate/optional
+   * user captures, or has no fixed-offset table in either representation.
+   */
+  static BranchOffsets analyzeBranchSlice(
+      Prog prog, int loInst, int hiInst, int branchStart, int branchMatchInst) {
+    int n = hiInst - loInst + 1;
+    if (n <= 0
+        || n > MAX_INSTS
+        || loInst <= 0
+        || hiInst >= prog.size()
+        || branchStart < loInst
+        || branchStart > hiInst
+        || branchMatchInst < loInst
+        || branchMatchInst > hiInst
+        || prog.hasGraphemeSemantics()) {
+      return null;
+    }
+    int localStart = branchStart - loInst;
+    int localMatch = branchMatchInst - loInst;
+
+    // D1: live set within [loInst, hiInst].
+    boolean[] reachable = new boolean[n];
+    int[] queue = new int[n];
+    int qHead = 0;
+    int qTail = 0;
+    reachable[localStart] = true;
+    queue[qTail++] = localStart;
+    int[] predCount = new int[n];
+    while (qHead < qTail) {
+      int u = queue[qHead++];
+      int globalU = loInst + u;
+      int s0 = sliceSucc0(prog, globalU, loInst, hiInst);
+      int s1 = sliceSucc1(prog, globalU, loInst, hiInst);
+      if (s0 >= 0) {
+        predCount[s0]++;
+        if (!reachable[s0]) {
+          reachable[s0] = true;
+          queue[qTail++] = s0;
+        }
+      }
+      if (s1 >= 0 && s1 != s0) {
+        predCount[s1]++;
+        if (!reachable[s1]) {
+          reachable[s1] = true;
+          queue[qTail++] = s1;
+        }
+      }
+    }
+    if (!reachable[localMatch]) {
+      return null;
+    }
+
+    int[] predStart = new int[n + 1];
+    for (int i = 0; i < n; i++) {
+      predStart[i + 1] = predStart[i] + predCount[i];
+    }
+    int[] predEdges = new int[predStart[n]];
+    int[] predCursor = Arrays.copyOf(predStart, n);
+    for (int i = 0; i < n; i++) {
+      if (!reachable[i]) {
+        continue;
+      }
+      int globalI = loInst + i;
+      int s0 = sliceSucc0(prog, globalI, loInst, hiInst);
+      int s1 = sliceSucc1(prog, globalI, loInst, hiInst);
+      if (s0 >= 0) {
+        predEdges[predCursor[s0]++] = i;
+      }
+      if (s1 >= 0 && s1 != s0) {
+        predEdges[predCursor[s1]++] = i;
+      }
+    }
+
+    boolean[] live = new boolean[n];
+    qHead = 0;
+    qTail = 0;
+    live[localMatch] = true;
+    queue[qTail++] = localMatch;
+    while (qHead < qTail) {
+      int v = queue[qHead++];
+      for (int e = predStart[v]; e < predStart[v + 1]; e++) {
+        int p = predEdges[e];
+        if (!live[p]) {
+          live[p] = true;
+          queue[qTail++] = p;
+        }
+      }
+    }
+    if (!live[localStart]) {
+      return null;
+    }
+
+    // D2: acyclic user captures (iterative Tarjan SCC over live slice).
+    if (!hasOnlyAcyclicSliceUserCaptures(prog, live, loInst, hiInst, n)) {
+      return null;
+    }
+
+    // D3: collect unique live user capture registers in this branch (at most 64 registers = 32
+    // groups so must-pass masks fit in one long).
+    int[] regs = new int[64];
+    int[] capLocalInst = new int[64];
+    int[] localBitOfInst = new int[n];
+    Arrays.fill(localBitOfInst, -1);
+    int regCount = 0;
+    for (int i = 0; i < n; i++) {
+      if (!live[i]) {
+        continue;
+      }
+      int globalI = loInst + i;
+      if (isUserCapture(prog, globalI)) {
+        int r = prog.arg(globalI);
+        // Reject duplicate live writes to the same register.
+        for (int k = 0; k < regCount; k++) {
+          if (regs[k] == r) {
+            return null;
+          }
+        }
+        if (regCount == 64) {
+          return null;
+        }
+        regs[regCount] = r;
+        capLocalInst[regCount] = i;
+        localBitOfInst[i] = regCount;
+        regCount++;
+      }
+    }
+    if (regCount == 0 || (regCount & 1) != 0) {
+      return null;
+    }
+    regs = Arrays.copyOf(regs, regCount);
+    capLocalInst = Arrays.copyOf(capLocalInst, regCount);
+    // Sort registers into ascending pairs so validation checks [2*g, 2*g+1] cleanly.
+    for (int i = 1; i < regCount; i++) {
+      int rKey = regs[i];
+      int instKey = capLocalInst[i];
+      int j = i - 1;
+      while (j >= 0 && regs[j] > rKey) {
+        regs[j + 1] = regs[j];
+        capLocalInst[j + 1] = capLocalInst[j];
+        j--;
+      }
+      regs[j + 1] = rKey;
+      capLocalInst[j + 1] = instKey;
+    }
+    for (int i = 0; i < regCount; i += 2) {
+      if ((regs[i] & 1) != 0 || regs[i + 1] != regs[i] + 1) {
+        return null;
+      }
+    }
+
+    // D4: must-pass forward AND-dataflow over local register bit positions.
+    long allMask = regCount == 64 ? -1L : (1L << regCount) - 1L;
+    long[] inMask = new long[n];
+    Arrays.fill(inMask, allMask);
+    inMask[localStart] = 0L;
+    boolean[] inQueue = new boolean[n];
+    qHead = 0;
+    qTail = 0;
+    queue[qTail++] = localStart;
+    inQueue[localStart] = true;
+    while (qHead != qTail) {
+      int u = queue[qHead++];
+      if (qHead == n) {
+        qHead = 0;
+      }
+      inQueue[u] = false;
+      int bit = localBitOfInst[u];
+      long out = bit >= 0 ? (inMask[u] | (1L << bit)) : inMask[u];
+      int globalU = loInst + u;
+      for (int edge = 0; edge < 2; edge++) {
+        int v =
+            edge == 0
+                ? sliceSucc0(prog, globalU, loInst, hiInst)
+                : sliceSucc1(prog, globalU, loInst, hiInst);
+        if (v < 0 || !live[v]) {
+          continue;
+        }
+        long next = inMask[v] & out;
+        if (next == inMask[v]) {
+          continue;
+        }
+        inMask[v] = next;
+        if (!inQueue[v]) {
+          queue[qTail++] = v;
+          if (qTail == n) {
+            qTail = 0;
+          }
+          inQueue[v] = true;
+        }
+      }
+    }
+    if ((inMask[localMatch] & allMask) != allMask) {
+      return null;
+    }
+
+    // D5–D7: forward/backward fixed-offset tables per representation.
+    Table utf16 =
+        computeSliceTable(
+            prog,
+            live,
+            predStart,
+            predEdges,
+            loInst,
+            hiInst,
+            localStart,
+            localMatch,
+            n,
+            capLocalInst,
+            false);
+    Table utf8 =
+        computeSliceTable(
+            prog,
+            live,
+            predStart,
+            predEdges,
+            loInst,
+            hiInst,
+            localStart,
+            localMatch,
+            n,
+            capLocalInst,
+            true);
+    if (utf16 == null && utf8 == null) {
+      return null;
+    }
+    return new BranchOffsets(
+        regs,
+        utf16 != null ? utf16.offsets : null,
+        utf16 != null ? utf16.minSpan : 0,
+        utf8 != null ? utf8.offsets : null,
+        utf8 != null ? utf8.minSpan : 0);
+  }
+
+  private static boolean hasOnlyAcyclicSliceUserCaptures(
+      Prog prog, boolean[] live, int loInst, int hiInst, int n) {
+    int[] index = new int[n];
+    Arrays.fill(index, -1);
+    int[] lowlink = new int[n];
+    boolean[] onStack = new boolean[n];
+    int[] tarjanStack = new int[n];
+    int tarjanTop = 0;
+    int[] dfsNode = new int[n];
+    int[] dfsEdge = new int[n];
+    int nextIndex = 0;
+
+    for (int root = 0; root < n; root++) {
+      if (!live[root] || index[root] != -1) {
+        continue;
+      }
+      index[root] = nextIndex;
+      lowlink[root] = nextIndex;
+      nextIndex++;
+      tarjanStack[tarjanTop++] = root;
+      onStack[root] = true;
+      dfsNode[0] = root;
+      dfsEdge[0] = 0;
+      int dfsTop = 1;
+
+      while (dfsTop > 0) {
+        int u = dfsNode[dfsTop - 1];
+        int edgeIdx = dfsEdge[dfsTop - 1];
+        if (edgeIdx < 2) {
+          dfsEdge[dfsTop - 1] = edgeIdx + 1;
+          int globalU = loInst + u;
+          int v =
+              edgeIdx == 0
+                  ? sliceSucc0(prog, globalU, loInst, hiInst)
+                  : sliceSucc1(prog, globalU, loInst, hiInst);
+          if (v < 0 || !live[v]) {
+            continue;
+          }
+          if (v == u) {
+            if (isUserCapture(prog, globalU)) {
+              return false;
+            }
+            continue;
+          }
+          if (index[v] == -1) {
+            index[v] = nextIndex;
+            lowlink[v] = nextIndex;
+            nextIndex++;
+            tarjanStack[tarjanTop++] = v;
+            onStack[v] = true;
+            dfsNode[dfsTop] = v;
+            dfsEdge[dfsTop] = 0;
+            dfsTop++;
+          } else if (onStack[v] && index[v] < lowlink[u]) {
+            lowlink[u] = index[v];
+          }
+        } else {
+          dfsTop--;
+          if (dfsTop > 0) {
+            int parent = dfsNode[dfsTop - 1];
+            if (lowlink[u] < lowlink[parent]) {
+              lowlink[parent] = lowlink[u];
+            }
+          }
+          if (lowlink[u] == index[u]) {
+            int sccSize = 0;
+            boolean hasUserCapture = false;
+            while (true) {
+              int w = tarjanStack[--tarjanTop];
+              onStack[w] = false;
+              sccSize++;
+              if (isUserCapture(prog, loInst + w)) {
+                hasUserCapture = true;
+              }
+              if (w == u) {
+                break;
+              }
+            }
+            if (sccSize > 1 && hasUserCapture) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  private static Table computeSliceTable(
+      Prog prog,
+      boolean[] live,
+      int[] predStart,
+      int[] predEdges,
+      int loInst,
+      int hiInst,
+      int localStart,
+      int localMatch,
+      int n,
+      int[] capLocalInst,
+      boolean utf8) {
+    int[] widths = new int[n];
+    for (int i = 0; i < n; i++) {
+      if (live[i]) {
+        widths[i] = instWidth(prog, loInst + i, utf8);
+      }
+    }
+
+    int[] off = new int[n];
+    Arrays.fill(off, BOTTOM);
+    int[] queue = new int[n];
+    boolean[] inQueue = new boolean[n];
+    int qHead = 0;
+    int qTail = 0;
+    off[localStart] = 0;
+    queue[qTail++] = localStart;
+    inQueue[localStart] = true;
+
+    while (qHead != qTail) {
+      int u = queue[qHead++];
+      if (qHead == n) {
+        qHead = 0;
+      }
+      inQueue[u] = false;
+      int step = add(off[u], widths[u]);
+      int globalU = loInst + u;
+      int v0 = sliceSucc0(prog, globalU, loInst, hiInst);
+      int v1 = sliceSucc1(prog, globalU, loInst, hiInst);
+      if (v0 >= 0 && live[v0]) {
+        int joined = join(off[v0], step);
+        if (joined != off[v0]) {
+          off[v0] = joined;
+          if (!inQueue[v0]) {
+            queue[qTail++] = v0;
+            if (qTail == n) {
+              qTail = 0;
+            }
+            inQueue[v0] = true;
+          }
+        }
+      }
+      if (v1 >= 0 && v1 != v0 && live[v1]) {
+        int joined = join(off[v1], step);
+        if (joined != off[v1]) {
+          off[v1] = joined;
+          if (!inQueue[v1]) {
+            queue[qTail++] = v1;
+            if (qTail == n) {
+              qTail = 0;
+            }
+            inQueue[v1] = true;
+          }
+        }
+      }
+    }
+
+    int[] toEnd = new int[n];
+    Arrays.fill(toEnd, BOTTOM);
+    Arrays.fill(inQueue, false);
+    qHead = 0;
+    qTail = 0;
+    toEnd[localMatch] = 0;
+    queue[qTail++] = localMatch;
+    inQueue[localMatch] = true;
+
+    while (qHead != qTail) {
+      int v = queue[qHead++];
+      if (qHead == n) {
+        qHead = 0;
+      }
+      inQueue[v] = false;
+      for (int e = predStart[v]; e < predStart[v + 1]; e++) {
+        int u = predEdges[e];
+        if (!live[u]) {
+          continue;
+        }
+        int step = add(toEnd[v], widths[u]);
+        int joined = join(toEnd[u], step);
+        if (joined != toEnd[u]) {
+          toEnd[u] = joined;
+          if (!inQueue[u]) {
+            queue[qTail++] = u;
+            if (qTail == n) {
+              qTail = 0;
+            }
+            inQueue[u] = true;
+          }
+        }
+      }
+    }
+
+    int regCount = capLocalInst.length;
+    int[] offsets = new int[regCount];
+    for (int i = 0; i < regCount; i++) {
+      int c = capLocalInst[i];
+      if (off[c] >= 0) {
+        offsets[i] = off[c];
+      } else if (toEnd[c] >= 0) {
+        offsets[i] = ~toEnd[c];
+      } else {
+        return null;
+      }
+    }
+
+    int minSpan = 0;
+    for (int i = 0; i < regCount; i += 2) {
+      int oStart = offsets[i];
+      int oEnd = offsets[i + 1];
+      if (oStart >= 0 && oEnd >= 0) {
+        if (oStart > oEnd) {
+          return null;
+        }
+        minSpan = Math.max(minSpan, oEnd);
+      } else if (oStart < 0 && oEnd < 0) {
+        int dStart = ~oStart;
+        int dEnd = ~oEnd;
+        if (dStart < dEnd) {
+          return null;
+        }
+        minSpan = Math.max(minSpan, dStart);
+      } else if (oStart >= 0) {
+        long span = (long) oStart + ~oEnd;
+        if (span > Integer.MAX_VALUE) {
+          return null;
+        }
+        minSpan = Math.max(minSpan, (int) span);
+      } else {
+        return null;
+      }
+    }
+    return new Table(offsets, minSpan);
+  }
+
+  private static int sliceSucc0(Prog prog, int globalId, int loInst, int hiInst) {
+    int target = succ0(prog, globalId, prog.size());
+    return target >= loInst && target <= hiInst ? target - loInst : -1;
+  }
+
+  private static int sliceSucc1(Prog prog, int globalId, int loInst, int hiInst) {
+    int target = succ1(prog, globalId, prog.size());
+    return target >= loInst && target <= hiInst ? target - loInst : -1;
+  }
+
   private static AnalysisResult analyzeInternal(Prog prog) {
     // D0: preconditions.
     int numCaptures = prog.numCaptures();

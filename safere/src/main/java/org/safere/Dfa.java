@@ -59,6 +59,9 @@ final class Dfa {
     static final ManyMatchResult NO_MATCH = new ManyMatchResult(false, new int[0]);
   }
 
+  /** Sentinel indicating no branch match ID was recorded. */
+  static final int NO_MATCH_ID = BranchCaptures.NO_MATCH_ID;
+
   /** Flag bit: this state contains a MATCH instruction. */
   private static final int FLAG_MATCH = 1 << 14;
 
@@ -154,6 +157,7 @@ final class Dfa {
     final int id;
     final int[] insts; // sorted NFA instruction IDs (CHAR_RANGE, EMPTY_WIDTH, and MATCH only)
     final int flags;
+    final int matchId;
     final boolean isHighestPriorityMatch;
     final StateAccelerator accelerator;
     // Only forward unanchored starts may use start-position acceleration.
@@ -171,6 +175,7 @@ final class Dfa {
         int id,
         int[] insts,
         int flags,
+        int matchId,
         int[] wordBoundaryMatchIds,
         int numClasses,
         boolean isHighestPriorityMatch,
@@ -178,6 +183,7 @@ final class Dfa {
       this.id = id;
       this.insts = insts;
       this.flags = flags;
+      this.matchId = matchId;
       this.wordBoundaryMatchIds = wordBoundaryMatchIds;
       this.isHighestPriorityMatch = isHighestPriorityMatch;
       this.accelerator = accelerator;
@@ -651,7 +657,8 @@ final class Dfa {
     int maxRows = cacheRowLimit(0);
     int rows =
         maxRows < 2 ? 0 : Math.min(maxRows, Math.max(2, INITIAL_TRANSITION_CELLS / numClasses));
-    this.deadState = new State(0, EMPTY_INSTS, 0, null, rows == 0 ? 0 : numClasses, false, null);
+    this.deadState =
+        new State(0, EMPTY_INSTS, 0, NO_MATCH_ID, null, rows == 0 ? 0 : numClasses, false, null);
     this.nextStateId = 1;
     this.transitions = new int[rows * numClasses];
     this.statesById = new State[rows];
@@ -1208,11 +1215,13 @@ final class Dfa {
       flags |= FLAG_UNIVERSAL_PREFIX;
       hasUniversalPrefixStates = true;
     }
+    int matchId = computeStateMatchId(insts, flags, wordBoundaryMatchIds);
     s =
         new State(
             nextStateId++,
             insts,
             flags,
+            matchId,
             wordBoundaryMatchIds,
             numClasses,
             isHighestPriorityMatch,
@@ -1431,10 +1440,76 @@ final class Dfa {
         && text.isCodePointBoundary(startLimit);
   }
 
+  private int computeStateMatchId(int[] insts, int flags, int[] wordBoundaryMatchIds) {
+    if ((flags & FLAG_MATCH) == 0) {
+      return NO_MATCH_ID;
+    }
+    if ((flags & (FLAG_MATCH_BEFORE | FLAG_MATCH_AFTER_DEFERRED)) == FLAG_MATCH_BEFORE
+        && wordBoundaryMatchIds != null
+        && wordBoundaryMatchIds.length > 0) {
+      return longest ? minMatchId(wordBoundaryMatchIds) : wordBoundaryMatchIds[0];
+    }
+    int best = NO_MATCH_ID;
+    for (int id : insts) {
+      if (prog.opCode(id) == InstOp.OP_MATCH) {
+        int arg = prog.arg(id);
+        if (!longest) {
+          return arg;
+        }
+        if (best == NO_MATCH_ID || arg < best) {
+          best = arg;
+        }
+      }
+    }
+    return best;
+  }
+
+  private static int minMatchId(int[] ids) {
+    int best = NO_MATCH_ID;
+    for (int id : ids) {
+      if (best == NO_MATCH_ID || id < best) {
+        best = id;
+      }
+    }
+    return best;
+  }
+
+  private static int selectMatchId(
+      boolean longest, int prevEnd, int newEnd, int prevId, int newId) {
+    if (longest && newEnd == prevEnd && prevId != NO_MATCH_ID) {
+      return newId == NO_MATCH_ID || prevId < newId ? prevId : newId;
+    }
+    return newId;
+  }
+
+  private int lastMatchId = NO_MATCH_ID;
+
+  /**
+   * Returns the winning branch match ID of the most recent forward search, or {@link #NO_MATCH_ID}.
+   */
+  int lastMatchId() {
+    return lastMatchId;
+  }
+
   /** Completes a forward search, publishing its final start-acceleration backoff state. */
   private SearchResult completeForwardSearch(SearchResult result, int pos, long startBackoff) {
+    lastMatchId = NO_MATCH_ID;
     lastStartBackoff = startBackoff;
     return completeSearch(result, pos);
+  }
+
+  private SearchResult completeForwardSearch(
+      int matchEnd, int matchId, int pos, long startBackoff) {
+    boolean matched = matchEnd >= 0;
+    lastMatchId = matched ? matchId : NO_MATCH_ID;
+    lastStartBackoff = startBackoff;
+    return completeSearch(new SearchResult(matched, matchEnd), pos);
+  }
+
+  private SearchResult completeForwardMatch(int matchEnd, int matchId, int pos, long startBackoff) {
+    lastMatchId = matchId;
+    lastStartBackoff = startBackoff;
+    return completeSearch(new SearchResult(true, matchEnd), pos);
   }
 
   /**
@@ -2089,10 +2164,20 @@ final class Dfa {
         emptyFlags =
             (emptyFlags | EmptyOp.UNICODE_NON_WORD_BOUNDARY) & ~EmptyOp.UNICODE_WORD_BOUNDARY;
       }
-      // Re-expand from the successors of EMPTY_WIDTH instructions that now pass.
+      // Re-expand from the successors of EMPTY_WIDTH instructions that now pass. In first-match
+      // forward mode, stop at the first OP_MATCH already valid at end-of-text so lower-priority
+      // assertions cannot overwrite its branch match ID.
       int seedCount = 0;
       for (int id : s.insts) {
-        if (prog.opCode(id) == InstOp.OP_EMPTY_WIDTH && (prog.arg(id) & ~emptyFlags) == 0) {
+        int op = prog.opCode(id);
+        if (op == InstOp.OP_MATCH
+            && !longest
+            && !collectAllMatches
+            && !prog.reversed()
+            && (matchEndAssertion & ~emptyFlags) == 0) {
+          break;
+        }
+        if (op == InstOp.OP_EMPTY_WIDTH && (prog.arg(id) & ~emptyFlags) == 0) {
           computeBuf[seedCount++] = prog.out(id);
         }
       }
@@ -2205,12 +2290,19 @@ final class Dfa {
       if (prog.opCode(id) == InstOp.OP_EMPTY_WIDTH && (prog.arg(id) & ~reExpandEmptyFlags) == 0) {
         int[] expanded = expand(new int[] {prog.out(id)}, 1, reExpandEmptyFlags);
         if (hasMatch(expanded)) {
-          hasMatchFromDeferred = true;
           if (collectAllMatches) {
+            hasMatchFromDeferred = true;
             allDeferredMatches = collectMatchIds(expanded, allDeferredMatches);
-          } else {
+          } else if (!hasMatchFromDeferred) {
+            hasMatchFromDeferred = true;
             deferredMatchIds = collectMatchIds(expanded);
             deferredMatchIsPrimary = isMatchPrimary(expanded);
+          } else if (longest) {
+            int best = minMatchId(deferredMatchIds);
+            int candidate = minMatchId(collectMatchIds(expanded));
+            if (candidate != NO_MATCH_ID && (best == NO_MATCH_ID || candidate < best)) {
+              deferredMatchIds = new int[] {candidate};
+            }
           }
           // Add non-MATCH instructions from this expansion.
           for (int x : expanded) {
@@ -2659,21 +2751,21 @@ final class Dfa {
       return completeForwardSearch(null, pos, startBackoff);
     }
 
-    boolean matched = false;
     int matchEnd = -1;
+    int matchId = NO_MATCH_ID;
     // Check if start state is already a match (e.g., empty pattern or .*? prefix).
     if (s.isMatch()) {
       if (isRequiredEndMatch(startPos, needEndMatch, textLen, trailingTermStart)) {
-        matched = true;
+        matchId = selectMatchId(longest, matchEnd, startPos, matchId, s.matchId);
         matchEnd = startPos;
         if (!longest && canStopAtFirstMatch(s, text, startPos, needEndMatch)) {
-          return completeForwardSearch(new SearchResult(true, startPos), pos, startBackoff);
+          return completeForwardMatch(startPos, matchId, pos, startBackoff);
         }
       }
     }
 
     if (s == deadState) {
-      return completeForwardSearch(new SearchResult(matched, matchEnd), pos, startBackoff);
+      return completeForwardSearch(matchEnd, matchId, pos, startBackoff);
     }
 
     AcceleratorPolicy activePolicy = startAccelerationPolicy(text, s);
@@ -2729,14 +2821,14 @@ final class Dfa {
       updateInnerProbeState(pos);
       if (s.isStartState
           && ((pos >= accelerationResumePos && pos != preselectedPos && textLen - pos >= minSkip)
-              || (!matched && innerProbeState == INNER_PROBE_READY))) {
-        int nextPos = fastForward(text, pos, startSkipLimit, s, utf8Cursor, !matched);
+              || (matchEnd < 0 && innerProbeState == INNER_PROBE_READY))) {
+        int nextPos = fastForward(text, pos, startSkipLimit, s, utf8Cursor, matchEnd < 0);
         if (WorkCounterConfig.ENABLED) {
           WorkCounter.recordStartScan(nextPos < 0 ? textLen - pos : nextPos - pos);
         }
         if (nextPos == -1) {
           pos = textLen;
-          return completeForwardSearch(new SearchResult(matched, matchEnd), pos, backoff);
+          return completeForwardSearch(matchEnd, matchId, pos, backoff);
         }
         backoff =
             AdaptiveBackoff.recordSkip(
@@ -2765,15 +2857,15 @@ final class Dfa {
           isAcceleratedState = this.isAcceleratedState;
           if (s.isMatch()) {
             if (isRequiredEndMatch(pos, needEndMatch, textLen, trailingTermStart)) {
-              matched = true;
+              matchId = selectMatchId(longest, matchEnd, pos, matchId, s.matchId);
               matchEnd = pos;
               if (!longest && canStopAtFirstMatch(s, text, pos, needEndMatch)) {
-                return completeForwardSearch(new SearchResult(true, pos), pos, backoff);
+                return completeForwardMatch(pos, matchId, pos, backoff);
               }
             }
           }
           if (s == deadState) {
-            return completeForwardSearch(new SearchResult(matched, matchEnd), pos, backoff);
+            return completeForwardSearch(matchEnd, matchId, pos, backoff);
           }
         }
       }
@@ -2828,9 +2920,9 @@ final class Dfa {
                   (ns.flags & (FLAG_MATCH_BEFORE | FLAG_MATCH_AFTER_DEFERRED)) == FLAG_MATCH_BEFORE;
               int endPos = useBefore ? pos : pos + 1;
               if (!longest && ns.isHighestPriorityMatch) {
-                return completeForwardSearch(new SearchResult(true, endPos), pos, backoff);
+                return completeForwardMatch(endPos, ns.matchId, pos, backoff);
               }
-              matched = true;
+              matchId = selectMatchId(longest, matchEnd, endPos, matchId, ns.matchId);
               matchEnd = endPos;
             }
             if (ns.isStartState
@@ -2895,9 +2987,9 @@ final class Dfa {
                 (ns.flags & (FLAG_MATCH_BEFORE | FLAG_MATCH_AFTER_DEFERRED)) == FLAG_MATCH_BEFORE;
             int endPos = useBefore ? pos : pos + 1;
             if (!longest && ns.isHighestPriorityMatch) {
-              return completeForwardSearch(new SearchResult(true, endPos), pos, backoff);
+              return completeForwardMatch(endPos, ns.matchId, pos, backoff);
             }
-            matched = true;
+            matchId = selectMatchId(longest, matchEnd, endPos, matchId, ns.matchId);
             matchEnd = endPos;
           }
           sId = nsId;
@@ -2936,14 +3028,14 @@ final class Dfa {
       updateInnerProbeState(pos);
       if (s.isStartState
           && ((pos >= accelerationResumePos && pos != preselectedPos && textLen - pos >= minSkip)
-              || (!matched && innerProbeState == INNER_PROBE_READY))) {
-        int nextPos = fastForward(text, pos, startSkipLimit, s, utf8Cursor, !matched);
+              || (matchEnd < 0 && innerProbeState == INNER_PROBE_READY))) {
+        int nextPos = fastForward(text, pos, startSkipLimit, s, utf8Cursor, matchEnd < 0);
         if (WorkCounterConfig.ENABLED) {
           WorkCounter.recordStartScan(nextPos < 0 ? textLen - pos : nextPos - pos);
         }
         if (nextPos == -1) {
           pos = textLen;
-          return completeForwardSearch(new SearchResult(matched, matchEnd), pos, backoff);
+          return completeForwardSearch(matchEnd, matchId, pos, backoff);
         }
         backoff =
             AdaptiveBackoff.recordSkip(
@@ -2967,15 +3059,15 @@ final class Dfa {
           }
           if (s.isMatch()) {
             if (isRequiredEndMatch(pos, needEndMatch, textLen, trailingTermStart)) {
-              matched = true;
+              matchId = selectMatchId(longest, matchEnd, pos, matchId, s.matchId);
               matchEnd = pos;
               if (!longest && canStopAtFirstMatch(s, text, pos, needEndMatch)) {
-                return completeForwardSearch(new SearchResult(true, pos), pos, backoff);
+                return completeForwardMatch(pos, matchId, pos, backoff);
               }
             }
           }
           if (s == deadState) {
-            return completeForwardSearch(new SearchResult(matched, matchEnd), pos, backoff);
+            return completeForwardSearch(matchEnd, matchId, pos, backoff);
           }
         }
       }
@@ -3066,10 +3158,10 @@ final class Dfa {
           if ((s.flags & (FLAG_MATCH_BEFORE | FLAG_MATCH_AFTER_DEFERRED)) == FLAG_MATCH_BEFORE) {
             int endPos = pos;
             if (isRequiredEndMatch(endPos, needEndMatch, textLen, trailingTermStart)) {
-              matched = true;
+              matchId = selectMatchId(longest, matchEnd, endPos, matchId, s.matchId);
               matchEnd = endPos;
               if (!longest && canStopAtFirstMatch(s, text, endPos, needEndMatch)) {
-                return completeForwardSearch(new SearchResult(true, matchEnd), pos, backoff);
+                return completeForwardMatch(matchEnd, matchId, pos, backoff);
               }
             }
           }
@@ -3079,10 +3171,10 @@ final class Dfa {
           if ((s.flags & (FLAG_MATCH_BEFORE | FLAG_MATCH_AFTER_DEFERRED)) != FLAG_MATCH_BEFORE) {
             int endPos = Math.min(nextPos, textLen);
             if (isRequiredEndMatch(endPos, needEndMatch, textLen, trailingTermStart)) {
-              matched = true;
+              matchId = selectMatchId(longest, matchEnd, endPos, matchId, s.matchId);
               matchEnd = endPos;
               if (!longest && canStopAtFirstMatch(s, text, endPos, needEndMatch)) {
-                return completeForwardSearch(new SearchResult(true, matchEnd), pos, backoff);
+                return completeForwardMatch(matchEnd, matchId, pos, backoff);
               }
             }
           }
@@ -3097,7 +3189,7 @@ final class Dfa {
               || (pos < accelerationResumePos && innerProbeState != INNER_PROBE_READY)));
     }
 
-    return completeForwardSearch(new SearchResult(matched, matchEnd), pos, backoff);
+    return completeForwardSearch(matchEnd, matchId, pos, backoff);
   }
 
   // ---------------------------------------------------------------------------
@@ -3684,6 +3776,9 @@ final class Dfa {
       switch (prog.opCode(id)) {
         case InstOp.OP_MATCH -> {
           return true;
+        }
+        case InstOp.OP_EMPTY_WIDTH -> {
+          return false;
         }
         case InstOp.OP_CHAR_RANGE -> {
           if (cp >= 0 && prog.matchesChar(id, cp)) {

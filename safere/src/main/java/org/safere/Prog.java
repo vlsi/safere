@@ -100,6 +100,8 @@ final class Prog {
   private boolean hasEmptyWidth;
   private boolean hasPreviousMatchEnd;
   private boolean scalarTailMemoSupported;
+  private boolean hasBranchMatchIds;
+  private BranchCaptures branchCaptures;
 
   /** Creates an empty program. */
   public Prog() {
@@ -164,6 +166,25 @@ final class Prog {
     this.hasTextAnchor = other.hasTextAnchor;
     this.hasEmptyWidth = other.hasEmptyWidth;
     this.hasPreviousMatchEnd = other.hasPreviousMatchEnd;
+    this.hasBranchMatchIds = other.hasBranchMatchIds;
+  }
+
+  /** Returns whether this program's {@code OP_MATCH} instructions carry top-level branch IDs. */
+  boolean hasBranchMatchIds() {
+    return hasBranchMatchIds;
+  }
+
+  void setHasBranchMatchIds(boolean hasBranchMatchIds) {
+    this.hasBranchMatchIds = hasBranchMatchIds;
+  }
+
+  /** Returns per-branch capture derivation metadata, or {@code null} when not applicable. */
+  BranchCaptures branchCaptures() {
+    return branchCaptures;
+  }
+
+  void setBranchCaptures(BranchCaptures branchCaptures) {
+    this.branchCaptures = branchCaptures;
   }
 
   private static int opCode(long inst) {

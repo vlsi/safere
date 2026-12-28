@@ -690,7 +690,7 @@ final class BitState {
     boolean matched = false;
 
     // Initialize captures and loop registers.
-    Arrays.fill(cap, -1);
+    Arrays.fill(cap, 0, ncap, -1);
     if (ncap > 0) {
       cap[0] = startPos;
     }
@@ -1270,10 +1270,6 @@ final class BitState {
     }
     if (cap.length < ncap) {
       cap = new int[ncap];
-    }
-    Arrays.fill(cap, 0, ncap, -1);
-    if (loopRegs.length > 0) {
-      Arrays.fill(loopRegs, -1);
     }
   }
 }

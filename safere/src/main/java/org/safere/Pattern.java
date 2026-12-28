@@ -130,6 +130,9 @@ public final class Pattern implements Serializable {
   /** Whether the forward DFA can run a flattened program for this pattern. */
   private final transient boolean forwardDfaSupported;
 
+  /** Per-branch capture derivation metadata for branch-tagged top-level alternations, or null. */
+  private final transient BranchCaptures branchCaptures;
+
   /**
    * Relative instruction budget for empty-stop forward DFA compilation so deeply nested nullable
    * loops fail closed to the unguarded existence DFA instead of growing quadratically.
@@ -247,14 +250,29 @@ public final class Pattern implements Serializable {
   /** Softly held OnePass automaton, built on first relevant use when eligible. */
   private transient volatile SoftReference<OnePass> onePassRef;
 
+  private static final byte CAPTURE_DEMAND_OBSERVED = 1;
+  private static final byte CAPTURE_DEMAND_FREE_UTF16 = 1 << 1;
+  private static final byte CAPTURE_DEMAND_FREE_UTF8 = 1 << 2;
+
   /**
-   * Whether a matcher has consumed inner captures, including already resolved captures and
-   * successful snapshots. Shared for this Pattern's lifetime across matchers, inputs and threads;
-   * independent of any matcher's current result. Exact fallback searches can reuse this hint to
-   * collect captures in a required pass; small-input heuristics may also avoid a redundant DFA
-   * pass. Internal resolution and group-zero-only access must not set it.
+   * 3-bit mask tracking sticky inner-capture demand and per-representation free-derivation hints:
+   *
+   * <ul>
+   *   <li>{@link #CAPTURE_DEMAND_OBSERVED}: a matcher consumed inner captures (including already
+   *       resolved captures and snapshots) on a representation where captures are not statically
+   *       derivable; exact fallback searches and anchored small-input heuristics may prefer a
+   *       capture engine.
+   *   <li>{@link #CAPTURE_DEMAND_FREE_UTF16} / {@link #CAPTURE_DEMAND_FREE_UTF8}: inner captures
+   *       are derivable without a capture-engine replay in that representation (via {@link
+   *       FixedOffsetCaptures} or all-derivable {@link BranchCaptures}), so subsequent group reads
+   *       short-circuit without re-running the slow check or setting {@link
+   *       #CAPTURE_DEMAND_OBSERVED}.
+   * </ul>
+   *
+   * <p>Shared for this {@code Pattern}'s lifetime across matchers, inputs, and threads; internal
+   * resolution and group-zero-only access must not mutate it.
    */
-  private transient volatile boolean innerCapturesObserved;
+  private transient volatile byte captureDemandState;
 
   /**
    * DFA equivalence-class setup for the forward DFA program ({@link #flatDfaProg()}), shared across
@@ -530,6 +548,14 @@ public final class Pattern implements Serializable {
     this.defaultPreparedMatchRunner = createPreparedRunner(false);
     this.regionPreparedMatchRunner = createPreparedRunner(true);
     this.forwardDfaSupported = computeForwardDfaSupport();
+    this.branchCaptures =
+        enginePathOptions.dfa()
+                && forwardDfaSupported
+                && dfaGroupZeroReliable
+                && prog.numLoopRegs() == 0
+                && prog.hasBranchMatchIds()
+            ? prog.branchCaptures()
+            : null;
     // Programs the forward DFA cannot run never need its setup.
     if (forwardDfaSupported && defaultFindUsuallyRunsForwardDfa()) {
       forwardDfaSetup();
@@ -617,6 +643,11 @@ public final class Pattern implements Serializable {
               reverseInnerTailReject(reverseInnerSearch, reject),
               prog.numCaptures());
     }
+  }
+
+  /** Returns per-branch capture derivation metadata, or {@code null} when not applicable. */
+  BranchCaptures branchCaptures() {
+    return branchCaptures;
   }
 
   /** Called after construction, and after cache publication for a PatternSet member. */
@@ -2224,12 +2255,43 @@ public final class Pattern implements Serializable {
   }
 
   boolean innerCapturesObserved() {
-    return innerCapturesObserved;
+    return (captureDemandState & CAPTURE_DEMAND_OBSERVED) != 0;
+  }
+
+  boolean captureDemandResolved(boolean utf8) {
+    int mask =
+        CAPTURE_DEMAND_OBSERVED | (utf8 ? CAPTURE_DEMAND_FREE_UTF8 : CAPTURE_DEMAND_FREE_UTF16);
+    return (captureDemandState & mask) != 0;
   }
 
   void recordInnerCaptureAccess() {
-    if (!innerCapturesObserved) {
-      innerCapturesObserved = true;
+    if ((captureDemandState & CAPTURE_DEMAND_OBSERVED) == 0) {
+      synchronized (threadCacheLock) {
+        captureDemandState = (byte) (captureDemandState | CAPTURE_DEMAND_OBSERVED);
+      }
+    }
+  }
+
+  void recordInnerCaptureDemandFor(boolean utf8) {
+    if (captureDemandResolved(utf8)) {
+      return;
+    }
+    synchronized (threadCacheLock) {
+      if (captureDemandResolved(utf8)) {
+        return;
+      }
+      // Keep FREE_* even if a rare fallback path (e.g. ReverseInnerSearch, tail memo, or DFA
+      // budget bailout) resolved a match without a branch match ID: setting OBSERVED would
+      // permanently steer future anchored matches()/lookingAt()/start-anchored find() away from
+      // the DFA onto BitState, defeating O(1) branch capture derivation on the common path.
+      boolean free =
+          fixedOffsetCaptures().derivable(utf8)
+              || (branchCaptures != null && branchCaptures.derivableAll(utf8));
+      int bit =
+          free
+              ? (utf8 ? CAPTURE_DEMAND_FREE_UTF8 : CAPTURE_DEMAND_FREE_UTF16)
+              : CAPTURE_DEMAND_OBSERVED;
+      captureDemandState = (byte) (captureDemandState | bit);
     }
   }
 

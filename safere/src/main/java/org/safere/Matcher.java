@@ -302,6 +302,10 @@ public final class Matcher implements MatchResult {
     }
     Dfa.SearchResult result =
         dfa.doSearch(scanner, startPos, anchored, longest, startPositionPreselected, startBackoff);
+    if (parentPattern.branchCaptures() != null) {
+      aux().lastBoundsMatchId =
+          result != null && result.matched() ? dfa.lastMatchId() : BranchCaptures.NO_MATCH_ID;
+    }
     startBackoff = dfa.startBackoff();
     recordDfaFindScan(scanner, startPos, dfa.lastSearchStop(), dfa.nativeScanUnits());
     return result;
@@ -651,6 +655,12 @@ public final class Matcher implements MatchResult {
 
   private boolean applyDeferredMatchResult(
       int start, int end, int ncap, boolean groupZeroResolved, boolean endMatch) {
+    return applyDeferredMatchResult(
+        start, end, ncap, groupZeroResolved, endMatch, BranchCaptures.NO_MATCH_ID);
+  }
+
+  private boolean applyDeferredMatchResult(
+      int start, int end, int ncap, boolean groupZeroResolved, boolean endMatch, int matchId) {
     findExhaustedAfterTerminalEmptyMatch = false;
     Arrays.fill(groups, -1);
     groups[0] = start;
@@ -658,11 +668,33 @@ public final class Matcher implements MatchResult {
     deferredMatchStart = start;
     deferredMatchEnd = end;
     deferredEndMatch = endMatch;
+    if (matchId >= 0) {
+      aux().deferredMatchId = matchId;
+    } else if (aux != null) {
+      aux.deferredMatchId = BranchCaptures.NO_MATCH_ID;
+    }
     capturesResolved = ncap <= 1;
     this.groupZeroResolved = groupZeroResolved;
     hasMatch = true;
     resultStatus = ResultStatus.MATCHED;
     return true;
+  }
+
+  private int lastBoundsMatchId() {
+    MatcherAuxState state = aux;
+    return state != null ? state.lastBoundsMatchId : BranchCaptures.NO_MATCH_ID;
+  }
+
+  private void clearLastBoundsMatchId() {
+    MatcherAuxState state = aux;
+    if (state != null) {
+      state.lastBoundsMatchId = BranchCaptures.NO_MATCH_ID;
+    }
+  }
+
+  private boolean applyDfaDeferredMatchResult(long bounds, int ncap) {
+    return applyDeferredMatchResult(
+        unpackStart(bounds), unpackEnd(bounds), ncap, true, false, lastBoundsMatchId());
   }
 
   private void clearCurrentResult() {
@@ -702,6 +734,9 @@ public final class Matcher implements MatchResult {
     deferredMatchStart = 0;
     deferredMatchEnd = 0;
     deferredEndMatch = false;
+    if (aux != null) {
+      aux.deferredMatchId = BranchCaptures.NO_MATCH_ID;
+    }
     deferredFind = false;
     deferredInRegion = false;
   }
@@ -860,15 +895,9 @@ public final class Matcher implements MatchResult {
   }
 
   private void recordInnerCaptureDemand() {
-    if (!parentPattern.innerCapturesObserved()) {
-      recordInnerCaptureDemandSlow();
-    }
-  }
-
-  private void recordInnerCaptureDemandSlow() {
-    // Derivation makes captures free, so do not steer later searches to capture engines.
-    if (!parentPattern.fixedOffsetCaptures().derivable(textScanner instanceof Utf8InputScanner)) {
-      parentPattern.recordInnerCaptureAccess();
+    boolean utf8 = textScanner instanceof Utf8InputScanner;
+    if (!parentPattern.captureDemandResolved(utf8)) {
+      parentPattern.recordInnerCaptureDemandFor(utf8);
     }
   }
 
@@ -966,7 +995,12 @@ public final class Matcher implements MatchResult {
       return REGISTER_NO_MATCH;
     }
     applyDeferredMatchResult(
-        unpackStart(result), unpackEnd(result), prog.numCaptures(), true, false);
+        unpackStart(result),
+        unpackEnd(result),
+        prog.numCaptures(),
+        true,
+        false,
+        lastBoundsMatchId());
     return REGISTER_MATCH;
   }
 
@@ -976,6 +1010,9 @@ public final class Matcher implements MatchResult {
       return StartRegisterSearch.SKIPPED;
     }
     long result = search.find(scanner, effectiveStart, startBackoff);
+    if (parentPattern.branchCaptures() != null) {
+      aux().lastBoundsMatchId = result >= 0 ? search.lastMatchId() : BranchCaptures.NO_MATCH_ID;
+    }
     if (result != StartRegisterSearch.SKIPPED) {
       if (WorkCounterConfig.ENABLED) {
         RouteTrace.enter(RouteStage.SRS);
@@ -1064,6 +1101,7 @@ public final class Matcher implements MatchResult {
       boolean exactCandidate,
       boolean emptyMatchDecides) {
     if (keepFindTailMemoFor(scanner, start)) {
+      clearLastBoundsMatchId();
       int[] result = findWithTailMemo(scanner, start, scanner.length(), 1);
       return result == null ? DFA_BOUNDS_NO_MATCH : packPositions(result[0], result[1]);
     }
@@ -1156,10 +1194,14 @@ public final class Matcher implements MatchResult {
       return packPositions(startLimit, end);
     }
     if (exactCandidate) {
+      int forwardMatchId = lastBoundsMatchId();
       diagnosticParticipation(MatchStrategy.DFA, StrategyRole.CANDIDATE_VERIFICATION);
       Dfa.SearchResult anchored = searchForwardDfa(dfa(false), scanner, startLimit, true, false);
       if (anchored != null && anchored.matched()) {
         return packPositions(startLimit, anchored.pos());
+      }
+      if (forwardMatchId >= 0) {
+        aux().lastBoundsMatchId = forwardMatchId;
       }
     }
     Dfa reverse = canUseReverseDfa() ? reverseDfa() : null;
@@ -1869,7 +1911,8 @@ public final class Matcher implements MatchResult {
         // Here the whole region fixes group zero; the guarded program resolves captures on demand.
         // Prefix/search matching still needs exact progress semantics to choose its match bounds.
         diagnosticBoundary(MatchStrategy.DFA);
-        return applyDeferredMatchResult(0, scanner.length(), prog.numCaptures(), true, true);
+        return applyDeferredMatchResult(
+            0, scanner.length(), prog.numCaptures(), true, true, lastBoundsMatchId());
       }
       if (dfaResult == null) {
         diagnosticDecision(
@@ -2002,7 +2045,8 @@ public final class Matcher implements MatchResult {
       }
       if (dfaResult != null && parentPattern.dfaGroupZeroReliable()) {
         diagnosticBoundary(MatchStrategy.DFA);
-        return applyDeferredMatchResult(0, dfaResult.pos(), prog.numCaptures(), true, false);
+        return applyDeferredMatchResult(
+            0, dfaResult.pos(), prog.numCaptures(), true, false, lastBoundsMatchId());
       }
       if (dfaResult == null) {
         diagnosticDecision(
@@ -3004,8 +3048,7 @@ public final class Matcher implements MatchResult {
           groupZeroFromEnd(scanner, effectiveStart, fwdResult.pos(), literalPrefixCandidateStart);
       if (bounds >= 0) {
         diagnosticBoundary(MatchStrategy.DFA);
-        return applyDeferredMatchResult(
-            unpackStart(bounds), unpackEnd(bounds), prog.numCaptures(), true, false);
+        return applyDfaDeferredMatchResult(bounds, prog.numCaptures());
       }
     }
 
@@ -4393,7 +4436,9 @@ public final class Matcher implements MatchResult {
     }
     MatcherAuxState auxState = aux;
     int[] matchOffsets = auxState.matchOffsets;
-    applyDeferredMatchResult(matchOffsets[0], matchOffsets[1], numCaptures, true, false);
+    int firstMatchId = auxState.lastBoundsMatchId;
+    applyDeferredMatchResult(
+        matchOffsets[0], matchOffsets[1], numCaptures, true, false, firstMatchId);
 
     LazyTemplate template = replacementTemplate(replacement);
     ReplacementSegment[] compiledTemplate = template.get();
@@ -4404,8 +4449,13 @@ public final class Matcher implements MatchResult {
     }
     FixedOffsetCaptures fixed =
         needsCaptures ? parentPattern.fixedOffsetCaptures() : FixedOffsetCaptures.NONE;
+    BranchCaptures branchCaptures = needsCaptures ? parentPattern.branchCaptures() : null;
     OnePass onePass =
-        needsCaptures && !fixed.derivable(false) ? parentPattern.onePassForSubmatch() : null;
+        needsCaptures
+                && !fixed.derivable(false)
+                && (branchCaptures == null || !branchCaptures.derivableAll(false))
+            ? parentPattern.onePassForSubmatch()
+            : null;
 
     int textLen = text.length();
     StringBuilder sb = new StringBuilder(textLen);
@@ -4425,47 +4475,8 @@ public final class Matcher implements MatchResult {
       groups[0] = matchStart;
       groups[1] = matchEnd;
       if (needsCaptures) {
-        if (fixed != FixedOffsetCaptures.NONE
-            && fixed.derive(false, matchStart, matchEnd, groups)) {
-          diagnosticCapture(MatchStrategy.FIXED_OFFSET);
-        } else {
-          Arrays.fill(groups, 2, groups.length, -1);
-          int[] resultGroups = null;
-          if (onePass != null) {
-            // The DFA fixed this match's bounds; requiring the match to end there matches the exact
-            // submatch contract and skips per-position match checks.
-            resultGroups = onePass.search(text, matchStart, matchEnd, true, numCaptures, groups);
-            if (resultGroups != null) {
-              diagnosticCapture(MatchStrategy.ONE_PASS);
-            }
-          }
-          if (resultGroups == null) {
-            boolean savedCaptureSearch = diagnosticCaptureSearch;
-            diagnosticCaptureSearch = true;
-            try {
-              resultGroups =
-                  searchWithBitStateOrNfa(
-                      prog,
-                      text,
-                      matchStart,
-                      matchEnd,
-                      matchEnd,
-                      true,
-                      false,
-                      false,
-                      numCaptures,
-                      true,
-                      groups);
-            } finally {
-              diagnosticCaptureSearch = savedCaptureSearch;
-            }
-          }
-          if (resultGroups != null) {
-            System.arraycopy(resultGroups, 0, groups, 0, groups.length);
-          }
-        }
-        capturesResolved = true;
-        groupZeroResolved = true;
+        resolveReplacementCaptures(
+            prog, fixed, branchCaptures, onePass, matchStart, matchEnd, numCaptures);
       }
 
       sb.append(text, builderAppendPos, matchStart);
@@ -4494,7 +4505,12 @@ public final class Matcher implements MatchResult {
 
     if (limit == 1) {
       applyDeferredMatchResult(
-          firstMatchStart, firstMatchEnd, parentPattern.prog().numCaptures(), true, false);
+          firstMatchStart,
+          firstMatchEnd,
+          parentPattern.prog().numCaptures(),
+          true,
+          false,
+          firstMatchId);
       auxState.appendPos = firstMatchEnd;
     } else {
       applyFailedMatchResult();
@@ -4509,6 +4525,60 @@ public final class Matcher implements MatchResult {
       accumulator.matchCount(matchesFound);
     }
     return sb.toString();
+  }
+
+  private void resolveReplacementCaptures(
+      Prog prog,
+      FixedOffsetCaptures fixed,
+      BranchCaptures branchCaptures,
+      OnePass onePass,
+      int matchStart,
+      int matchEnd,
+      int numCaptures) {
+    if (fixed != FixedOffsetCaptures.NONE && fixed.derive(false, matchStart, matchEnd, groups)) {
+      diagnosticCapture(MatchStrategy.FIXED_OFFSET);
+    } else if (branchCaptures != null
+        && lastBoundsMatchId() >= 0
+        && branchCaptures.derive(lastBoundsMatchId(), false, matchStart, matchEnd, groups, false)) {
+      diagnosticCapture(MatchStrategy.DFA);
+    } else {
+      Arrays.fill(groups, 2, groups.length, -1);
+      int[] resultGroups = null;
+      if (onePass != null) {
+        // The DFA fixed this match's bounds; requiring the match to end there matches the exact
+        // submatch contract and skips per-position match checks.
+        resultGroups = onePass.search(text, matchStart, matchEnd, true, numCaptures, groups);
+        if (resultGroups != null) {
+          diagnosticCapture(MatchStrategy.ONE_PASS);
+        }
+      }
+      if (resultGroups == null) {
+        boolean savedCaptureSearch = diagnosticCaptureSearch;
+        diagnosticCaptureSearch = true;
+        try {
+          resultGroups =
+              searchWithBitStateOrNfa(
+                  prog,
+                  text,
+                  matchStart,
+                  matchEnd,
+                  matchEnd,
+                  true,
+                  false,
+                  false,
+                  numCaptures,
+                  true,
+                  groups);
+        } finally {
+          diagnosticCaptureSearch = savedCaptureSearch;
+        }
+      }
+      if (resultGroups != null) {
+        System.arraycopy(resultGroups, 0, groups, 0, groups.length);
+      }
+    }
+    capturesResolved = true;
+    groupZeroResolved = true;
   }
 
   /**
@@ -4551,6 +4621,7 @@ public final class Matcher implements MatchResult {
       return 0;
     }
     // As find() runs the reverse-inner search before doFindCore, run it before start acceleration.
+    clearLastBoundsMatchId();
     long bounds = reverseInnerGroupZeroBounds(pos);
     if (ReverseInnerSearch.isResume(bounds)) {
       pos = (int) bounds;
@@ -5590,10 +5661,25 @@ public final class Matcher implements MatchResult {
   }
 
   private boolean tryDeriveFixedOffsetCaptures(boolean utf8) {
-    // Fixed-offset captures follow from exact group-zero bounds; no engine pass or input reads.
+    // Fixed-offset and branch-tagged captures follow from exact group-zero bounds; no engine pass
+    // or input reads.
+    if (!groupZeroResolved) {
+      return false;
+    }
+    BranchCaptures branchCaptures = parentPattern.branchCaptures();
+    if (branchCaptures != null) {
+      MatcherAuxState state = aux;
+      if (state != null
+          && state.deferredMatchId >= 0
+          && branchCaptures.derive(
+              state.deferredMatchId, utf8, deferredMatchStart, deferredMatchEnd, groups, true)) {
+        diagnosticCapture(MatchStrategy.DFA);
+        capturesResolved = true;
+        return true;
+      }
+    }
     FixedOffsetCaptures fixed = parentPattern.fixedOffsetCaptures();
     if (fixed != FixedOffsetCaptures.NONE
-        && groupZeroResolved
         && fixed.derive(utf8, deferredMatchStart, deferredMatchEnd, groups)) {
       diagnosticCapture(MatchStrategy.FIXED_OFFSET);
       capturesResolved = true;

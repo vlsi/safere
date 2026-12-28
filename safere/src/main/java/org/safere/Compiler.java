@@ -230,17 +230,92 @@ final class Compiler extends Walker<Compiler.Frag> {
     c.forDfa = forDfa;
     c.enforceEmptyStop = forDfa && enforceEmptyStop && !reversed;
 
-    // Walk the AST to produce fragments.
-    Frag all = c.walkExponential(prepared.root, Frag.NO_MATCH, 2 * c.maxInst);
-    if (c.failed) {
-      return null;
-    }
+    BranchCaptures.Plan branchPlan =
+        !reversed && !forDfa ? BranchCaptures.plan(prepared.root, prepared.numCaptures) : null;
+    int[] branchStarts = null;
+    int[] branchMatchInsts = null;
+    int[] branchLoInsts = null;
+    int[] branchHiInsts = null;
+    Frag all;
 
-    // Append Match(0).
-    c.reversed = false;
-    all = c.cat(all, c.match(0));
-    if (c.failed) {
-      return null;
+    if (branchPlan != null) {
+      int branchCount = branchPlan.branchCount();
+      branchStarts = new int[branchCount];
+      branchMatchInsts = new int[branchCount];
+      branchLoInsts = new int[branchCount];
+      branchHiInsts = new int[branchCount];
+      Frag[] branchFrags = new Frag[branchCount];
+
+      Frag prefixFrag = null;
+      for (Regexp prefixNode : branchPlan.prefixNodes()) {
+        Frag pf = c.walkExponential(prefixNode, Frag.NO_MATCH, 2 * c.maxInst);
+        if (c.failed) {
+          return null;
+        }
+        prefixFrag = prefixFrag == null ? pf : c.cat(prefixFrag, pf);
+      }
+
+      List<Regexp> suffixAssertions = branchPlan.suffixAssertions();
+      for (int b = 0; b < branchCount; b++) {
+        BranchCaptures.BranchSpec spec = branchPlan.branch(b);
+        int loInst = c.prog.size();
+        Frag bf = c.walkExponential(spec.ast(), Frag.NO_MATCH, 2 * c.maxInst);
+        if (c.failed) {
+          return null;
+        }
+        if (!isNoMatch(bf)) {
+          // Wrap with any enclosing outer captures in reverse order (innermost first).
+          int[] outer = spec.outerGroups();
+          for (int gIdx = outer.length - 1; gIdx >= 0; gIdx--) {
+            bf = c.capture(bf, outer[gIdx]);
+            if (c.failed) {
+              return null;
+            }
+          }
+          for (Regexp suffixNode : suffixAssertions) {
+            Frag sf = c.walkExponential(suffixNode, Frag.NO_MATCH, 2 * c.maxInst);
+            if (c.failed) {
+              return null;
+            }
+            bf = c.cat(bf, sf);
+          }
+          Frag mf = c.match(b);
+          if (c.failed) {
+            return null;
+          }
+          int matchInst = mf.begin;
+          bf = c.cat(bf, mf);
+          branchLoInsts[b] = loInst;
+          branchHiInsts[b] = c.prog.size() - 1;
+          branchStarts[b] = bf.begin;
+          branchMatchInsts[b] = matchInst;
+        }
+        branchFrags[b] = bf;
+      }
+
+      // Combine branches right-to-left to preserve exact left-to-right alternation priority
+      // while avoiding a deep left-leaning ALT spine on the job stack.
+      Frag altFrag = branchFrags[branchCount - 1];
+      for (int b = branchCount - 2; b >= 0; b--) {
+        altFrag = c.alt(branchFrags[b], altFrag);
+        if (c.failed) {
+          return null;
+        }
+      }
+      all = prefixFrag != null ? c.cat(prefixFrag, altFrag) : altFrag;
+    } else {
+      // Walk the AST to produce fragments.
+      all = c.walkExponential(prepared.root, Frag.NO_MATCH, 2 * c.maxInst);
+      if (c.failed) {
+        return null;
+      }
+
+      // Append Match(0).
+      c.reversed = false;
+      all = c.cat(all, c.match(0));
+      if (c.failed) {
+        return null;
+      }
     }
 
     c.prog.setReversed(reversed);
@@ -270,6 +345,18 @@ final class Compiler extends Walker<Compiler.Frag> {
 
     c.prog.setNumCaptures(prepared.numCaptures);
     c.prog.setNumLoopRegs(c.nextLoopReg);
+
+    if (branchPlan != null
+        && c.nextLoopReg == 0
+        && !c.prog.hasGraphemeSemantics()
+        && !c.prog.hasPreviousMatchEnd()) {
+      BranchCaptures branchCaptures =
+          branchPlan.build(c.prog, branchStarts, branchMatchInsts, branchLoInsts, branchHiInsts);
+      if (branchCaptures != null) {
+        c.prog.setHasBranchMatchIds(true);
+        c.prog.setBranchCaptures(branchCaptures);
+      }
+    }
 
     return c.prog;
   }

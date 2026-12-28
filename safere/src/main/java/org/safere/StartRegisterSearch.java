@@ -187,7 +187,11 @@ final class StartRegisterSearch {
    */
   static final int START_ENTRY = 1 << 28;
 
+  /** Sentinel indicating no branch match ID was recorded. */
+  static final int NO_MATCH_ID = BranchCaptures.NO_MATCH_ID;
+
   private final Prog prog;
+  private final boolean trackMatchId;
   private final int handoffDistance;
   private final StringStartAccelerator stringAccelerator;
   private final AcceleratorPolicy stringPolicy;
@@ -217,9 +221,12 @@ final class StartRegisterSearch {
    */
   private final int row;
 
+  private final long rowReciprocal;
+
   private final int eotColumn;
 
   private final long cacheRowBytes;
+  private final int eventBytes;
   private long cachedStateBytes;
   // State IDs start at 1. All per-state arrays have the same capacity as the transition rows.
   private int nextStateId = 1;
@@ -227,6 +234,7 @@ final class StartRegisterSearch {
   private HashMap<St, St> interned = new HashMap<>();
   private final St[] startStates = new St[16];
   private int[] matchRankOf = new int[INITIAL_STATE_CAPACITY];
+  private int[] matchIdOf;
   private boolean[] stopOf = new boolean[INITIAL_STATE_CAPACITY];
   private StateAccelerator[] accelOf = new StateAccelerator[INITIAL_STATE_CAPACITY];
   private boolean[] accelChecked = new boolean[INITIAL_STATE_CAPACITY];
@@ -246,6 +254,7 @@ final class StartRegisterSearch {
   private int[] infoSrc0 = new int[INITIAL_EVENT_CAPACITY];
   private int[] infoSrc1 = new int[INITIAL_EVENT_CAPACITY];
   private int[] infoDeferredRank = new int[INITIAL_EVENT_CAPACITY];
+  private int[] infoDeferredMatchId;
   private int infoCount;
 
   private boolean overflowed;
@@ -262,6 +271,7 @@ final class StartRegisterSearch {
   private int searchEnd;
   private int nativeScanUnits;
   private int searchEvents;
+  private int lastMatchId = NO_MATCH_ID;
 
   @ColdPath("Setup.")
   private StartRegisterSearch(
@@ -270,6 +280,10 @@ final class StartRegisterSearch {
       Utf8StartAccelerator utf8Accelerator,
       boolean hasInnerLiteral) {
     this.prog = prog;
+    this.trackMatchId = prog.hasBranchMatchIds();
+    this.matchIdOf = trackMatchId ? new int[INITIAL_STATE_CAPACITY] : null;
+    this.infoDeferredMatchId = trackMatchId ? new int[INITIAL_EVENT_CAPACITY] : null;
+    this.eventBytes = trackMatchId ? EVENT_BYTES + Integer.BYTES : EVENT_BYTES;
     // Once starts fail, let the forward DFA probe the suffix on its usual failure budget.
     this.handoffDistance =
         hasInnerLiteral ? InnerLiteralSearch.MIN_FAILED_INPUT_UNITS : HANDOFF_DISTANCE;
@@ -303,8 +317,14 @@ final class StartRegisterSearch {
       this.eotColumn = 128;
     }
     this.row = nonAsciiBounds != null ? eotColumn + 1 : eotColumn + 2;
-    // Per-row metadata includes one int, four flags, two references, and hash table buckets.
-    this.cacheRowBytes = (row + 1L) * Integer.BYTES + 4L * Byte.BYTES + 5L * REFERENCE_BYTES;
+    // Exact unsigned reciprocal for dividing stateOffset = stateId * row by row without idiv:
+    // since stateId * row <= MAX_STATES * MAX_ROW < 2^25 < 2^32, ((stateOffset * R) >>> 32) ==
+    // stateId.
+    this.rowReciprocal = ((1L << 32) + row - 1) / row;
+    // Per-row metadata includes one (or two when branch-tagged) ints, four flags, two references,
+    // and hash table buckets.
+    this.cacheRowBytes =
+        (row + (trackMatchId ? 2L : 1L)) * Integer.BYTES + 4L * Byte.BYTES + 5L * REFERENCE_BYTES;
     // Four rows fit easily even at the maximum width allowed above. Program-sized search
     // scratch and the non-ASCII boundaries are independent of the cache.
     this.transitions = new int[row * INITIAL_STATE_CAPACITY];
@@ -368,6 +388,7 @@ final class StartRegisterSearch {
     searchEnd = startPos;
     nativeScanUnits = 0;
     searchEvents = 0;
+    lastMatchId = NO_MATCH_ID;
     if (pause > 0) {
       pause--;
       return SKIPPED;
@@ -440,6 +461,13 @@ final class StartRegisterSearch {
     return nativeScanUnits;
   }
 
+  /**
+   * Returns the winning branch match ID of the last matched {@link #find}, or {@link #NO_MATCH_ID}.
+   */
+  int lastMatchId() {
+    return lastMatchId;
+  }
+
   /** Runs one search without the adaptive switch, for differential tests. */
   long searchForTesting(InputScanner text, int startPos) {
     startBackoff = AdaptiveBackoff.NEUTRAL;
@@ -469,7 +497,7 @@ final class StartRegisterSearch {
     return FIXED_CACHE_BYTES
         + cachedStateBytes
         + cacheRowBytes * states.length
-        + EVENT_BYTES * (long) infoNext.length;
+        + (long) eventBytes * infoNext.length;
   }
 
   /** Number of cache resets, for tests. */
@@ -507,13 +535,13 @@ final class StartRegisterSearch {
     int r1 = -1;
     int matchStart = -2;
     int matchEnd = -1;
+    int matchSource = 0;
     int pos = startPos;
     int[] transitions = this.transitions;
     int row = this.row;
     int stateOffset = s.id * row;
     // The first position at which the start accelerator may run, or MAX_VALUE when it never may.
-    int resumePos =
-        startPolicy(text) != null ? AdaptiveBackoff.resumePos(startBackoff) : Integer.MAX_VALUE;
+    int resumePos = initialResumePos(text);
     // Set on entering a start-like state, with no match seen, when a handoff or skip may be due.
     boolean startEntry = false;
     // Where a handoff becomes due. Leaving the start-like states takes an event (the attempt that
@@ -567,6 +595,7 @@ final class StartRegisterSearch {
               matchStart = r1;
               t -= MATCH1;
             }
+            matchSource = t;
           } else {
             t -= START_ENTRY;
             // No start-like state follows a recorded match: the match cuts the unanchored loop.
@@ -628,6 +657,7 @@ final class StartRegisterSearch {
             matchStart = r1;
             t -= MATCH1;
           }
+          matchSource = t;
         } else if (t >= START_ENTRY) {
           t -= START_ENTRY;
           startEntry = true;
@@ -642,6 +672,7 @@ final class StartRegisterSearch {
       if (deferred != NONE) {
         matchStart = start(deferred, r0, r1, pos);
         matchEnd = pos;
+        matchSource = t;
       }
       int n0 = register(infoSrc0[info], r0, r1, pos);
       r1 = register(infoSrc1[info], r0, r1, pos);
@@ -649,24 +680,49 @@ final class StartRegisterSearch {
       // The search may have left the start-like states.
       handoffPos = fullHandoffPos;
       int next = infoNext[info];
+      int nextOffset = next * row;
       int rank = matchRankOf[next];
       if (rank != NONE) {
         matchStart = start(rank, r0, r1, nextPos);
         matchEnd = nextPos;
+        matchSource = nextOffset;
       }
       if (stopOf[next] || cp < 0) {
         // Accelerated searches exiting via restart() NO_MATCH skip this store; see
         // hasStartAccelerator.
-        searchEvents = events;
-        return stop(finish(matchStart, matchEnd), nextPos);
+        return finishAt(matchStart, matchEnd, matchSource, nextPos, events);
       }
       if (r0 < 0 && blindFallback(startPos, nextPos, ++blindEvents)) {
         return FALLBACK;
       }
-      stateOffset = next * row;
+      stateOffset = nextOffset;
       pos = nextPos;
       startEntry = startLikeOf[next];
     }
+  }
+
+  private int initialResumePos(InputScanner text) {
+    return startPolicy(text) != null ? AdaptiveBackoff.resumePos(startBackoff) : Integer.MAX_VALUE;
+  }
+
+  private long finishAt(int matchStart, int matchEnd, int matchSource, int end, int events) {
+    searchEvents = events;
+    searchEnd = end;
+    if (matchEnd < 0) {
+      lastMatchId = NO_MATCH_ID;
+      return NO_MATCH;
+    }
+    if (matchStart < 0 || matchStart >= matchEnd) {
+      lastMatchId = NO_MATCH_ID;
+      return FALLBACK;
+    }
+    if (matchIdOf != null) {
+      lastMatchId =
+          matchSource > 0
+              ? matchIdOf[(int) ((matchSource * rowReciprocal) >>> 32)]
+              : (matchSource < 0 ? infoDeferredMatchId[-matchSource - 1] : NO_MATCH_ID);
+    }
+    return ((long) matchStart << 32) | matchEnd;
   }
 
   private long stop(long result, int end) {
@@ -796,16 +852,6 @@ final class StartRegisterSearch {
       case OLD_FRESH -> pos;
       default -> -1;
     };
-  }
-
-  private static long finish(int matchStart, int matchEnd) {
-    if (matchEnd < 0) {
-      return NO_MATCH;
-    }
-    if (matchStart < 0 || matchStart >= matchEnd) {
-      return FALLBACK;
-    }
-    return ((long) matchStart << 32) | matchEnd;
   }
 
   /**
@@ -958,6 +1004,9 @@ final class StartRegisterSearch {
     transitions = Arrays.copyOf(transitions, capacity * row);
     states = Arrays.copyOf(states, capacity);
     matchRankOf = Arrays.copyOf(matchRankOf, capacity);
+    if (matchIdOf != null) {
+      matchIdOf = Arrays.copyOf(matchIdOf, capacity);
+    }
     stopOf = Arrays.copyOf(stopOf, capacity);
     accelOf = Arrays.copyOf(accelOf, capacity);
     accelChecked = Arrays.copyOf(accelChecked, capacity);
@@ -970,6 +1019,9 @@ final class StartRegisterSearch {
     infoSrc0 = Arrays.copyOf(infoSrc0, capacity);
     infoSrc1 = Arrays.copyOf(infoSrc1, capacity);
     infoDeferredRank = Arrays.copyOf(infoDeferredRank, capacity);
+    if (infoDeferredMatchId != null) {
+      infoDeferredMatchId = Arrays.copyOf(infoDeferredMatchId, capacity);
+    }
   }
 
   private boolean reserveState(long stateBytes) {
@@ -1013,6 +1065,7 @@ final class StartRegisterSearch {
     final boolean lastUnicodeWord;
     int id;
     int matchRank = NONE;
+    int matchId = NO_MATCH_ID;
     boolean highestPriorityMatch;
     private final int hash;
 
@@ -1154,6 +1207,7 @@ final class StartRegisterSearch {
     for (int i = 0; i < s.pcs.length; i++) {
       if (prog.opCode(s.pcs[i]) == InstOp.OP_MATCH) {
         s.matchRank = s.groups[i] < REGISTERS ? s.groups[i] : UNKNOWN;
+        s.matchId = prog.arg(s.pcs[i]);
         s.highestPriorityMatch = i == 0;
         break;
       }
@@ -1164,6 +1218,9 @@ final class StartRegisterSearch {
     }
     startLikeOf[s.id] = startLike;
     matchRankOf[s.id] = s.matchRank;
+    if (matchIdOf != null) {
+      matchIdOf[s.id] = s.matchId;
+    }
     stopOf[s.id] = s.highestPriorityMatch || s.pcs.length == 0;
     return s;
   }
@@ -1239,7 +1296,7 @@ final class StartRegisterSearch {
   private boolean isPlainSelfLoop(St s, int cp) {
     int[] src = new int[REGISTERS];
     int[] deferred = {NONE};
-    St successor = next(s, cp, src, deferred, /* probe= */ true);
+    St successor = next(s, cp, src, deferred, null, /* probe= */ true);
     return deferred[0] == NONE
         && (src[0] == NONE || src[0] == 0)
         && (src[1] == NONE || src[1] == 1)
@@ -1268,7 +1325,8 @@ final class StartRegisterSearch {
   private int computeTransitionUncached(St s, int cp, int column) {
     int[] src = new int[REGISTERS];
     int[] deferred = {NONE};
-    St ns = next(s, cp, src, deferred, /* probe= */ false);
+    int[] deferredId = trackMatchId ? new int[] {NO_MATCH_ID} : null;
+    St ns = next(s, cp, src, deferred, deferredId, /* probe= */ false);
     if (ns == null) {
       return 0;
     }
@@ -1296,7 +1354,7 @@ final class StartRegisterSearch {
           };
     } else {
       if (infoCount == infoNext.length) {
-        long availableEvents = (CACHE_BYTE_BUDGET - estimatedCacheBytes()) / EVENT_BYTES;
+        long availableEvents = (CACHE_BYTE_BUDGET - estimatedCacheBytes()) / eventBytes;
         if (availableEvents == 0) {
           overflowed = true;
           return 0;
@@ -1307,6 +1365,9 @@ final class StartRegisterSearch {
       infoSrc0[infoCount] = src[0];
       infoSrc1[infoCount] = src[1];
       infoDeferredRank[infoCount] = deferred[0];
+      if (infoDeferredMatchId != null) {
+        infoDeferredMatchId[infoCount] = deferredId[0];
+      }
       infoCount++;
       t = -infoCount;
     }
@@ -1320,7 +1381,8 @@ final class StartRegisterSearch {
    * comparison and reports any deferred match as rank 0.
    */
   @ColdPath("Runs on a transition cache miss or while analyzing a new state.")
-  private St next(St s, int cp, int[] src, int[] deferredRank, boolean probe) {
+  private St next(
+      St s, int cp, int[] src, int[] deferredRank, int[] deferredMatchIdOut, boolean probe) {
     if (cp < 0) {
       int flags = 0;
       if (hasWordBoundary) {
@@ -1362,6 +1424,7 @@ final class StartRegisterSearch {
     IntArrayList tg = new IntArrayList();
     boolean deferredMatch = false;
     int deferredGroup = NONE;
+    int deferredMatchId = NO_MATCH_ID;
     IntArrayList ep = null;
     IntArrayList eg = null;
     for (int i = 0; i < s.pcs.length; i++) {
@@ -1391,6 +1454,7 @@ final class StartRegisterSearch {
         if (firstMatch >= 0) {
           deferredMatch = true;
           deferredGroup = eg.get(firstMatch);
+          deferredMatchId = prog.arg(ep.get(firstMatch));
           for (int k = 0; k < ep.size(); k++) {
             if (prog.opCode(ep.get(k)) != InstOp.OP_MATCH) {
               tp.add(ep.get(k));
@@ -1462,6 +1526,9 @@ final class StartRegisterSearch {
     // match in ns replaces it; only report the deferred match when ns has none.
     if (deferredMatch && ns.matchRank == NONE) {
       deferredRank[0] = deferredGroup < REGISTERS ? deferredGroup : UNKNOWN;
+      if (deferredMatchIdOut != null) {
+        deferredMatchIdOut[0] = deferredMatchId;
+      }
     }
     return ns;
   }

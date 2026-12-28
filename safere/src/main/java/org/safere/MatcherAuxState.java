@@ -36,6 +36,11 @@ final class MatcherAuxState {
   int[] matchOffsets;
   boolean replacementNeedsCaptures;
 
+  // Branch-tagged DFA / StartRegisterSearch match IDs; only written when Pattern.branchCaptures()
+  // is non-null.
+  int deferredMatchId = BranchCaptures.NO_MATCH_ID;
+  int lastBoundsMatchId = BranchCaptures.NO_MATCH_ID;
+
   // Repeated-find tail memo state for avoiding quadratic rescanning on overlapping tails.
   FindTailMemo findTailMemo;
   long findTailMemoMaxBytes = FindTailMemo.DEFAULT_MAX_BYTES;
