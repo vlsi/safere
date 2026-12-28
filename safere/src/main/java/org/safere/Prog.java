@@ -10,8 +10,10 @@ package org.safere;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 
 /**
  * A compiled regular expression program. During compilation instructions live in a mutable list of
@@ -352,6 +354,27 @@ final class Prog {
     return instructions.get(index);
   }
 
+  /** Returns true if the program has been frozen into its packed layout. */
+  boolean isFrozen() {
+    return packed != null;
+  }
+
+  /**
+   * Returns the number of deduplicated {@code CHAR_CLASS} range tables stored in this frozen
+   * program. Must be called only when {@link #isFrozen()} is {@code true}.
+   */
+  int distinctCharClassCount() {
+    return classRanges == null ? 0 : classRanges.length;
+  }
+
+  /**
+   * Returns the {@code index}-th deduplicated {@code CHAR_CLASS} range table stored in this frozen
+   * program. Callers must not mutate the returned array.
+   */
+  int[] distinctCharClassRanges(int index) {
+    return classRanges[index];
+  }
+
   /** Returns the total number of instructions. */
   public int size() {
     return packed != null ? packed.length : instructions.size();
@@ -409,6 +432,7 @@ final class Prog {
     int[][] rangesBuf = null;
     long[] bitmapsBuf = null;
     int classCount = 0;
+    IdentityHashMap<int[], Integer> classIndexByRanges = null;
     if (n == 0) {
       words = EMPTY_PACKED;
     } else {
@@ -508,18 +532,45 @@ final class Prog {
           }
           case InstOp.OP_CHAR_CLASS -> {
             out = checkOut(inst.out);
-            if (rangesBuf == null) {
-              rangesBuf = new int[1][];
-              bitmapsBuf = new long[2];
-            } else if (classCount == rangesBuf.length) {
-              rangesBuf = Arrays.copyOf(rangesBuf, rangesBuf.length * 2);
-              bitmapsBuf = Arrays.copyOf(bitmapsBuf, bitmapsBuf.length * 2);
+            int[] ranges = inst.ranges;
+            int existing = -1;
+            if (classIndexByRanges != null) {
+              Integer idx = classIndexByRanges.get(ranges);
+              if (idx != null) {
+                existing = idx;
+              }
+            } else {
+              for (int c = 0; c < classCount; c++) {
+                if (sameReference(rangesBuf[c], ranges)) {
+                  existing = c;
+                  break;
+                }
+              }
             }
-            payload = classCount;
-            rangesBuf[classCount] = inst.ranges;
-            bitmapsBuf[classCount * 2] = inst.bitmap0;
-            bitmapsBuf[classCount * 2 + 1] = inst.bitmap1;
-            classCount++;
+            if (existing >= 0) {
+              payload = existing;
+            } else {
+              if (rangesBuf == null) {
+                rangesBuf = new int[1][];
+                bitmapsBuf = new long[2];
+              } else if (classCount == rangesBuf.length) {
+                rangesBuf = Arrays.copyOf(rangesBuf, rangesBuf.length * 2);
+                bitmapsBuf = Arrays.copyOf(bitmapsBuf, bitmapsBuf.length * 2);
+              }
+              payload = classCount;
+              rangesBuf[classCount] = ranges;
+              bitmapsBuf[classCount * 2] = inst.bitmap0;
+              bitmapsBuf[classCount * 2 + 1] = inst.bitmap1;
+              if (classIndexByRanges != null) {
+                classIndexByRanges.put(ranges, classCount);
+              } else if (classCount == 8) {
+                classIndexByRanges = new IdentityHashMap<>(16);
+                for (int c = 0; c <= classCount; c++) {
+                  classIndexByRanges.put(rangesBuf[c], c);
+                }
+              }
+              classCount++;
+            }
           }
           default -> throw new IllegalStateException("unknown opcode: " + opCode);
         }
@@ -550,6 +601,11 @@ final class Prog {
     this.hasPreviousMatchEnd = previousMatchEnd;
     this.scalarTailMemoSupported = scalarTailMemo;
     this.lineStartUnixLines = lineStartUnix;
+  }
+
+  /** Compares two {@code int[]} range arrays by identity (arrays inherit {@link Object#equals}). */
+  private static boolean sameReference(Object a, Object b) {
+    return Objects.equals(a, b);
   }
 
   private static int checkOut(int out) {
@@ -1261,10 +1317,10 @@ final class Prog {
     private long[] flatWords;
     private int flatSize;
     private int reachableRangeExtraPairs;
-    private int reachableClasses;
     private int emittedRangeExtraCount;
     private int emittedProgressCheckCount;
-    private int emittedClassCount;
+    private final boolean[] emittedClassSeen;
+    private int emittedDistinctClassCount;
 
     private boolean graphemeSemantics;
     private boolean graphemeCluster;
@@ -1288,6 +1344,8 @@ final class Prog {
       this.reachableList = new IntArrayList(scratchCap);
       this.stack = new IntArrayList(scratchCap);
       this.firstPred = new int[ninst];
+      this.emittedClassSeen =
+          source.classRanges != null ? new boolean[source.classRanges.length] : null;
       this.textAnchor = source.anchorStart || source.anchorEnd;
       this.scalarTailMemo = true;
       this.lineStartUnix = true;
@@ -1337,20 +1395,23 @@ final class Prog {
       int[][] srcClassRanges = source.classRanges;
       long[] srcClassBitmaps = source.classBitmaps;
       boolean shareClasses =
-          emittedClassCount > 0
+          emittedDistinctClassCount > 0
               && srcClassRanges != null
-              && reachableClasses == srcClassRanges.length;
+              && emittedDistinctClassCount == srcClassRanges.length;
       int[][] flatClassRanges;
       long[] flatClassBitmaps;
-      if (emittedClassCount == 0) {
+      int[] classRemap = null;
+      if (emittedDistinctClassCount == 0) {
         flatClassRanges = null;
         flatClassBitmaps = null;
       } else if (shareClasses) {
         flatClassRanges = srcClassRanges;
         flatClassBitmaps = srcClassBitmaps;
       } else {
-        flatClassRanges = new int[emittedClassCount][];
-        flatClassBitmaps = new long[emittedClassCount * 2];
+        flatClassRanges = new int[emittedDistinctClassCount][];
+        flatClassBitmaps = new long[emittedDistinctClassCount * 2];
+        classRemap = new int[srcClassRanges.length];
+        Arrays.fill(classRemap, -1);
       }
 
       if ((flatExtra == null || shareExtra) && (flatClassRanges == null || shareClasses)) {
@@ -1385,11 +1446,15 @@ final class Prog {
             dstExtra += 2;
           } else if (op == InstOp.OP_CHAR_CLASS && !shareClasses) {
             int srcIdx = (int) (word >>> ARG_SHIFT);
-            flatClassRanges[dstClass] = srcClassRanges[srcIdx];
-            flatClassBitmaps[dstClass * 2] = srcClassBitmaps[srcIdx * 2];
-            flatClassBitmaps[dstClass * 2 + 1] = srcClassBitmaps[srcIdx * 2 + 1];
-            flatWords[i] = ((long) dstClass << ARG_SHIFT) | (word & FLAGS_AND_OP_MASK) | out;
-            dstClass++;
+            int dstIdx = classRemap[srcIdx];
+            if (dstIdx < 0) {
+              dstIdx = dstClass++;
+              classRemap[srcIdx] = dstIdx;
+              flatClassRanges[dstIdx] = srcClassRanges[srcIdx];
+              flatClassBitmaps[dstIdx * 2] = srcClassBitmaps[srcIdx * 2];
+              flatClassBitmaps[dstIdx * 2 + 1] = srcClassBitmaps[srcIdx * 2 + 1];
+            }
+            flatWords[i] = ((long) dstIdx << ARG_SHIFT) | (word & FLAGS_AND_OP_MASK) | out;
           } else {
             flatWords[i] = (word & ~OUT_MASK_LONG) | out;
           }
@@ -1532,8 +1597,6 @@ final class Prog {
               InstOp.OP_GRAPHEME_CLUSTER -> {
             if (op == InstOp.OP_CHAR_RANGE && (word & FLAG_EXTRA) != 0) {
               reachableRangeExtraPairs++;
-            } else if (op == InstOp.OP_CHAR_CLASS) {
-              reachableClasses++;
             }
             int out = (int) word & OUT_MASK;
             addRoot(out);
@@ -1713,7 +1776,11 @@ final class Prog {
             emitWithRootOut(word);
           }
           case InstOp.OP_CHAR_CLASS -> {
-            emittedClassCount++;
+            int classIdx = (int) (word >>> ARG_SHIFT);
+            if (!emittedClassSeen[classIdx]) {
+              emittedClassSeen[classIdx] = true;
+              emittedDistinctClassCount++;
+            }
             emitWithRootOut(word);
           }
           case InstOp.OP_PROGRESS_CHECK -> {

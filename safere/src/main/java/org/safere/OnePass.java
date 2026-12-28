@@ -6,6 +6,7 @@
 package org.safere;
 
 import java.util.Arrays;
+import java.util.Objects;
 
 /**
  * One-pass NFA execution engine. For patterns where the NFA is deterministic (at most one possible
@@ -559,46 +560,192 @@ final class OnePass {
     }
   }
 
+  /** Compares two {@code int[]} range arrays by identity (arrays inherit {@link Object#equals}). */
+  private static boolean sameReference(Object a, Object b) {
+    return Objects.equals(a, b);
+  }
+
   /**
    * Builds sorted code point boundaries from all CHAR_RANGE and CHAR_CLASS instructions. The last
    * class extends to {@link Utils#MAX_RUNE}: a class starting above it could never be matched, so
    * it would only widen every row.
    */
+  @ColdPath("Runs once per OnePass program.")
   private static int[] buildBoundaries(Prog prog) {
-    IntArrayList bounds = new IntArrayList();
-    bounds.add(0);
+    long ascii0 = 1L; // boundary 0 is always included
+    long ascii1 = 0L;
+    boolean bound128 = false;
+    IntArrayList nonAscii = null;
+    boolean frozen = prog.isFrozen();
+    int lastFoldLo = -1;
+    int lastFoldHi = -1;
+    int[] lastClassRanges = null;
     for (int i = 0; i < prog.size(); i++) {
       int op = prog.opCode(i);
       if (op == InstOp.OP_CHAR_RANGE) {
         int lo = prog.charRangeLo(i);
         int hi = prog.charRangeHi(i);
-        bounds.add(lo);
-        if (hi < Utils.MAX_RUNE) {
-          bounds.add(hi + 1);
+        if (lo < 64) {
+          ascii0 |= 1L << lo;
+        } else if (lo < 128) {
+          ascii1 |= 1L << (lo - 64);
+        } else if (lo == 128) {
+          bound128 = true;
+        } else {
+          if (nonAscii == null) {
+            nonAscii = new IntArrayList();
+          }
+          nonAscii.add(lo);
         }
-        if (prog.foldCase(i)) {
+        if (hi < Utils.MAX_RUNE) {
+          int next = hi + 1;
+          if (next < 64) {
+            ascii0 |= 1L << next;
+          } else if (next < 128) {
+            ascii1 |= 1L << (next - 64);
+          } else if (next == 128) {
+            bound128 = true;
+          } else {
+            if (nonAscii == null) {
+              nonAscii = new IntArrayList();
+            }
+            nonAscii.add(next);
+          }
+        }
+        if (prog.foldCase(i) && (lo != lastFoldLo || hi != lastFoldHi)) {
+          lastFoldLo = lo;
+          lastFoldHi = hi;
           for (int r = lo; r <= hi; r++) {
             int folded = Inst.simpleFold(r);
             while (folded != r) {
-              bounds.add(folded);
+              if (folded < 64) {
+                ascii0 |= 1L << folded;
+              } else if (folded < 128) {
+                ascii1 |= 1L << (folded - 64);
+              } else if (folded == 128) {
+                bound128 = true;
+              } else {
+                if (nonAscii == null) {
+                  nonAscii = new IntArrayList();
+                }
+                nonAscii.add(folded);
+              }
               if (folded < Utils.MAX_RUNE) {
-                bounds.add(folded + 1);
+                int next = folded + 1;
+                if (next < 64) {
+                  ascii0 |= 1L << next;
+                } else if (next < 128) {
+                  ascii1 |= 1L << (next - 64);
+                } else if (next == 128) {
+                  bound128 = true;
+                } else {
+                  if (nonAscii == null) {
+                    nonAscii = new IntArrayList();
+                  }
+                  nonAscii.add(next);
+                }
               }
               folded = Inst.simpleFold(folded);
             }
           }
         }
-      } else if (op == InstOp.OP_CHAR_CLASS) {
+      } else if (!frozen && op == InstOp.OP_CHAR_CLASS) {
         int[] ranges = prog.charClassRanges(i);
-        for (int j = 0; j < ranges.length; j += 2) {
-          bounds.add(ranges[j]);
-          if (ranges[j + 1] < Utils.MAX_RUNE) {
-            bounds.add(ranges[j + 1] + 1);
+        if (!sameReference(ranges, lastClassRanges)) {
+          lastClassRanges = ranges;
+          for (int j = 0; j < ranges.length; j += 2) {
+            int lo = ranges[j];
+            if (lo < 64) {
+              ascii0 |= 1L << lo;
+            } else if (lo < 128) {
+              ascii1 |= 1L << (lo - 64);
+            } else if (lo == 128) {
+              bound128 = true;
+            } else {
+              if (nonAscii == null) {
+                nonAscii = new IntArrayList();
+              }
+              nonAscii.add(lo);
+            }
+            int hi = ranges[j + 1];
+            if (hi < Utils.MAX_RUNE) {
+              int next = hi + 1;
+              if (next < 64) {
+                ascii0 |= 1L << next;
+              } else if (next < 128) {
+                ascii1 |= 1L << (next - 64);
+              } else if (next == 128) {
+                bound128 = true;
+              } else {
+                if (nonAscii == null) {
+                  nonAscii = new IntArrayList();
+                }
+                nonAscii.add(next);
+              }
+            }
           }
         }
       }
     }
-    return bounds.toSortedUniqueArray();
+    if (frozen) {
+      int classCount = prog.distinctCharClassCount();
+      for (int c = 0; c < classCount; c++) {
+        int[] ranges = prog.distinctCharClassRanges(c);
+        for (int j = 0; j < ranges.length; j += 2) {
+          int lo = ranges[j];
+          if (lo < 64) {
+            ascii0 |= 1L << lo;
+          } else if (lo < 128) {
+            ascii1 |= 1L << (lo - 64);
+          } else if (lo == 128) {
+            bound128 = true;
+          } else {
+            if (nonAscii == null) {
+              nonAscii = new IntArrayList();
+            }
+            nonAscii.add(lo);
+          }
+          int hi = ranges[j + 1];
+          if (hi < Utils.MAX_RUNE) {
+            int next = hi + 1;
+            if (next < 64) {
+              ascii0 |= 1L << next;
+            } else if (next < 128) {
+              ascii1 |= 1L << (next - 64);
+            } else if (next == 128) {
+              bound128 = true;
+            } else {
+              if (nonAscii == null) {
+                nonAscii = new IntArrayList();
+              }
+              nonAscii.add(next);
+            }
+          }
+        }
+      }
+    }
+    int asciiCount = Long.bitCount(ascii0) + Long.bitCount(ascii1) + (bound128 ? 1 : 0);
+    int[] sortedNonAscii = nonAscii != null ? nonAscii.toSortedUniqueArray() : null;
+    int total = asciiCount + (sortedNonAscii != null ? sortedNonAscii.length : 0);
+    int[] result = new int[total];
+    int idx = 0;
+    long bits = ascii0;
+    while (bits != 0) {
+      result[idx++] = Long.numberOfTrailingZeros(bits);
+      bits &= bits - 1;
+    }
+    bits = ascii1;
+    while (bits != 0) {
+      result[idx++] = 64 + Long.numberOfTrailingZeros(bits);
+      bits &= bits - 1;
+    }
+    if (bound128) {
+      result[idx++] = 128;
+    }
+    if (sortedNonAscii != null) {
+      System.arraycopy(sortedNonAscii, 0, result, idx, sortedNonAscii.length);
+    }
+    return result;
   }
 
   // -------------------------------------------------------------------------

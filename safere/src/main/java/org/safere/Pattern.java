@@ -332,7 +332,8 @@ public final class Pattern implements Serializable {
                 flatDfaProg(),
                 dfaStartAcceleration() ? stringStartAccelerator : null,
                 dfaStartAcceleration() ? utf8StartAccelerator : null,
-                innerLiteralSearch != null);
+                innerLiteralSearch != null,
+                forwardDfaSetup().boundaries());
       }
     }
     return cache.startRegister;
@@ -1028,13 +1029,14 @@ public final class Pattern implements Serializable {
       diagnostics.participate(MatchStrategy.DFA, StrategyRole.REJECT_PREFILTER);
       diagnostics.incrementForwardDfaSearchCount();
     }
-    Dfa.SearchResult result =
-        forwardExistenceDfa().searchExists(scanner, from, false, false, AdaptiveBackoff.NEUTRAL);
-    if (result != null) {
+    long result =
+        forwardExistenceDfa()
+            .searchExistsPacked(scanner, from, false, false, AdaptiveBackoff.NEUTRAL);
+    if (!Dfa.isBailed(result)) {
       if (diagnostics != null) {
         diagnostics.boundary(MatchStrategy.DFA);
       }
-      return result.matched();
+      return Dfa.isMatched(result);
     }
     if (diagnostics != null) {
       diagnostics.decision(
@@ -1168,16 +1170,16 @@ public final class Pattern implements Serializable {
     }
     // The forward DFA checks a stripped end anchor itself, as the matcher's DFA pass relies on, so
     // end-anchored programs that the reverse probe could not settle avoid the NFA here too.
-    Dfa.SearchResult result =
+    long result =
         forwardExistenceDfa()
-            .searchExists(
+            .searchExistsPacked(
                 scanner,
                 searchStart,
                 prog.anchorStart(),
                 startPositionPreselected,
                 AdaptiveBackoff.NEUTRAL);
-    if (result != null) {
-      return result.matched();
+    if (!Dfa.isBailed(result)) {
+      return Dfa.isMatched(result);
     }
     return Nfa.search(
             nfaProg(prog),
@@ -1226,12 +1228,12 @@ public final class Pattern implements Serializable {
                     null, scanner, searchStart, enginePathOptions)))) {
       return false;
     }
-    Dfa.SearchResult result =
+    long result =
         forwardExistenceDfa()
-            .searchExists(
+            .searchExistsPacked(
                 scanner, searchStart, false, startPositionPreselected, AdaptiveBackoff.NEUTRAL);
-    if (result != null) {
-      return result.matched();
+    if (!Dfa.isBailed(result)) {
+      return Dfa.isMatched(result);
     }
     return Nfa.search(
             nfaProg(prog),
@@ -1364,17 +1366,17 @@ public final class Pattern implements Serializable {
     }
     diagnostics.participate(MatchStrategy.DFA, StrategyRole.REJECT_PREFILTER);
     diagnostics.incrementForwardDfaSearchCount();
-    Dfa.SearchResult result =
+    long result =
         forwardExistenceDfa()
-            .searchExists(
+            .searchExistsPacked(
                 scanner,
                 searchStart,
                 prog.anchorStart(),
                 startPositionPreselected,
                 AdaptiveBackoff.NEUTRAL);
-    if (result != null) {
+    if (!Dfa.isBailed(result)) {
       diagnostics.boundary(MatchStrategy.DFA);
-      return result.matched();
+      return Dfa.isMatched(result);
     }
     diagnostics.decision(
         MatchStrategy.DFA, StrategyDisposition.FALLBACK, StrategyReason.DFA_BUDGET_EXCEEDED);
@@ -1509,15 +1511,16 @@ public final class Pattern implements Serializable {
       diagnostics.incrementReverseDfaSearchCount();
     }
     int length = scanner.length();
-    Dfa.SearchResult result =
-        reverse.doSearchReverse(scanner, length, searchFrom, true, leftmostStart, maxInputUnits);
+    long result =
+        reverse.searchReversePacked(
+            scanner, length, searchFrom, true, leftmostStart, maxInputUnits);
     int start = -1;
     boolean ambiguous = false;
-    boolean budgetExceeded = result == null;
-    boolean windowExceeded = result != null && result.scanLimitReached();
-    if (result != null && result.matched() && result.pos() >= searchFrom) {
-      start = result.pos();
-      ambiguous = result.ambiguous();
+    boolean budgetExceeded = Dfa.isBailed(result);
+    boolean windowExceeded = !budgetExceeded && Dfa.isScanLimitReached(result);
+    if (!budgetExceeded && Dfa.isMatched(result) && Dfa.resultPos(result) >= searchFrom) {
+      start = Dfa.resultPos(result);
+      ambiguous = Dfa.isAmbiguous(result);
     }
     // Non-multiline $ also accepts the position before a final line terminator. Span searches
     // compare both endpoints for the leftmost start; exact matching decides the prioritized end.
@@ -1527,17 +1530,17 @@ public final class Pattern implements Serializable {
         if (diagnostics != null) {
           diagnostics.incrementReverseDfaSearchCount();
         }
-        Dfa.SearchResult alternative =
-            reverse.doSearchReverse(
+        long alternative =
+            reverse.searchReversePacked(
                 scanner, trailingStart, searchFrom, true, leftmostStart, maxInputUnits);
-        budgetExceeded = alternative == null;
-        windowExceeded |= alternative != null && alternative.scanLimitReached();
-        if (alternative != null
-            && alternative.matched()
-            && alternative.pos() >= searchFrom
-            && (start < 0 || alternative.pos() < start)) {
-          start = alternative.pos();
-          ambiguous = alternative.ambiguous();
+        budgetExceeded = Dfa.isBailed(alternative);
+        windowExceeded |= !budgetExceeded && Dfa.isScanLimitReached(alternative);
+        if (!budgetExceeded
+            && Dfa.isMatched(alternative)
+            && Dfa.resultPos(alternative) >= searchFrom
+            && (start < 0 || Dfa.resultPos(alternative) < start)) {
+          start = Dfa.resultPos(alternative);
+          ambiguous = Dfa.isAmbiguous(alternative);
         }
       }
     }
@@ -1593,12 +1596,12 @@ public final class Pattern implements Serializable {
       if (WorkCounterConfig.ENABLED) {
         RouteTrace.enter(RouteStage.FWD);
       }
-      Dfa.SearchResult result = forwardFirstMatchDfa().doSearch(scanner, start, true, false);
-      if (result != null) {
+      long result = forwardFirstMatchDfa().searchPacked(scanner, start, true, false);
+      if (!Dfa.isBailed(result)) {
         if (diagnostics != null) {
           diagnostics.boundary(MatchStrategy.DFA);
         }
-        return result.matched();
+        return Dfa.isMatched(result);
       }
       if (diagnostics != null) {
         diagnostics.decision(
@@ -1997,16 +2000,16 @@ public final class Pattern implements Serializable {
     }
     // The forward DFA checks a stripped end anchor itself, as the matcher's DFA pass relies on, so
     // end-anchored programs that the reverse probe could not settle avoid the NFA here too.
-    Dfa.SearchResult result =
+    long result =
         forwardExistenceDfa()
-            .searchExists(
+            .searchExistsPacked(
                 scanner,
                 searchStart,
                 prog.anchorStart(),
                 startPositionPreselected,
                 AdaptiveBackoff.NEUTRAL);
-    if (result != null) {
-      return result.matched();
+    if (!Dfa.isBailed(result)) {
+      return Dfa.isMatched(result);
     }
     long literalMatch = findLiteralAlternationAfterDfa(scanner, searchStart);
     if (literalMatch != LiteralAlternation.FALLBACK) {
@@ -2059,12 +2062,12 @@ public final class Pattern implements Serializable {
                     input, null, searchStart, enginePathOptions)))) {
       return false;
     }
-    Dfa.SearchResult result =
+    long result =
         forwardExistenceDfa()
-            .searchExists(
+            .searchExistsPacked(
                 scanner, searchStart, false, startPositionPreselected, AdaptiveBackoff.NEUTRAL);
-    if (result != null) {
-      return result.matched();
+    if (!Dfa.isBailed(result)) {
+      return Dfa.isMatched(result);
     }
     long literalMatch = findLiteralAlternationAfterDfa(scanner, searchStart);
     if (literalMatch != LiteralAlternation.FALLBACK) {
@@ -3217,20 +3220,20 @@ public final class Pattern implements Serializable {
       diagnostics.participate(MatchStrategy.DFA, StrategyRole.REJECT_PREFILTER);
       diagnostics.incrementReverseDfaSearchCount();
     }
-    Dfa.SearchResult rev =
-        reverse.doSearchReverse(scanner, length, searchFrom, true, false, probeUnits);
-    if (rev == null) {
+    long rev = reverse.searchReversePacked(scanner, length, searchFrom, true, false, probeUnits);
+    if (Dfa.isBailed(rev)) {
       if (diagnostics != null) {
         diagnostics.decision(
             MatchStrategy.DFA, StrategyDisposition.FALLBACK, StrategyReason.DFA_BUDGET_EXCEEDED);
       }
       return false;
     }
-    if (!rev.matched()
-        || rev.ambiguous()
-        || rev.pos() < searchFrom
-        || (rev.pos() > searchFrom && !scanner.isCodePointBoundary(rev.pos()))) {
-      if (diagnostics != null && rev.scanLimitReached()) {
+    int revPos = Dfa.resultPos(rev);
+    if (!Dfa.isMatched(rev)
+        || Dfa.isAmbiguous(rev)
+        || revPos < searchFrom
+        || (revPos > searchFrom && !scanner.isCodePointBoundary(revPos))) {
+      if (diagnostics != null && Dfa.isScanLimitReached(rev)) {
         diagnostics.decision(
             MatchStrategy.DFA, StrategyDisposition.FALLBACK, StrategyReason.WORK_BUDGET_EXCEEDED);
       }
@@ -3243,10 +3246,10 @@ public final class Pattern implements Serializable {
       diagnostics.participate(MatchStrategy.DFA, StrategyRole.CANDIDATE_VERIFICATION);
       diagnostics.incrementForwardDfaSearchCount();
     }
-    Dfa.SearchResult fwd =
+    long fwd =
         forwardExistenceDfa()
-            .searchExists(scanner, rev.pos(), true, false, AdaptiveBackoff.NEUTRAL);
-    return fwd != null && fwd.matched();
+            .searchExistsPacked(scanner, revPos, true, false, AdaptiveBackoff.NEUTRAL);
+    return !Dfa.isBailed(fwd) && Dfa.isMatched(fwd);
   }
 
   /** Returns the find decisions shared by every find entry point. */

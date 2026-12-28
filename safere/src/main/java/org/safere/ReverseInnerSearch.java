@@ -587,17 +587,17 @@ final class ReverseInnerSearch {
         if (forward == null) {
           forward = matcher.reverseInnerForwardDfa();
         }
-        Dfa.SearchResult confirmed = forward.doSearch(scanner, start, true, false, false);
+        long confirmed = forward.searchPacked(scanner, start, true, false, false);
         int stop = forward.lastSearchStop();
         if (WorkCounterConfig.ENABLED) {
           WorkCounter.recordReverseInnerUnits(stop - start);
         }
         maxTouched = Math.max(maxTouched, stop);
-        if (confirmed == null) {
+        if (confirmed < 0L) {
           break;
         }
-        if (confirmed.matched()) {
-          int end = confirmed.pos();
+        if (Dfa.isMatched(confirmed)) {
+          int end = (int) confirmed;
           if (stop - end > OVERSHOOT_SLACK) {
             matcher.reverseInnerResume = stop;
           }
@@ -654,18 +654,18 @@ final class ReverseInnerSearch {
    */
   private static long matchAtStart(Matcher matcher, InputScanner scanner) {
     Dfa forward = matcher.reverseInnerForwardDfa();
-    Dfa.SearchResult result = forward.doSearch(scanner, 0, true, false, false);
+    long result = forward.searchPacked(scanner, 0, true, false, false);
     int stop = forward.lastSearchStop();
     if (WorkCounterConfig.ENABLED) {
       WorkCounter.recordReverseInnerUnits(stop);
     }
-    if (result == null) {
+    if (Dfa.isBailed(result)) {
       return RESUME | START_TRY_BAIL_BIT | stop;
     }
-    if (!result.matched()) {
+    if (!Dfa.isMatched(result)) {
       return RESUME | stop;
     }
-    int end = result.pos();
+    int end = Dfa.resultPos(result);
     if (stop - end > OVERSHOOT_SLACK) {
       matcher.reverseInnerResume = stop;
     }
@@ -716,14 +716,14 @@ final class ReverseInnerSearch {
    */
   private static int prefixStart(Dfa prefix, InputScanner scanner, int hit, int from, int lastHit) {
     int maxInputUnits = lastHit > from ? hit - lastHit + 1 : Math.max(1, hit - from);
-    Dfa.SearchResult result = prefix.doSearchReverse(scanner, hit, from, true, true, maxInputUnits);
+    long result = prefix.searchReversePacked(scanner, hit, from, true, true, maxInputUnits);
     if (WorkCounterConfig.ENABLED) {
       WorkCounter.recordReverseInnerUnits(hit - Math.max(from, prefix.lastSearchStop()));
     }
-    if (result == null || result.scanLimitReached() || result.ambiguous()) {
+    if (Dfa.isBailed(result) || Dfa.isScanLimitReached(result) || Dfa.isAmbiguous(result)) {
       return HAND_OVER;
     }
-    return result.matched() ? result.pos() : NO_START;
+    return Dfa.isMatched(result) ? Dfa.resultPos(result) : NO_START;
   }
 
   @Override

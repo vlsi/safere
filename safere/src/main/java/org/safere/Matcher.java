@@ -262,24 +262,23 @@ public final class Matcher implements MatchResult {
     return true;
   }
 
-  private Dfa.SearchResult searchForwardDfa(
-      Dfa dfa, InputScanner scanner, boolean anchored, boolean longest) {
+  private long searchForwardDfa(Dfa dfa, InputScanner scanner, boolean anchored, boolean longest) {
     return searchForwardDfa(dfa, scanner, 0, anchored, longest);
   }
 
-  private Dfa.SearchResult searchForwardDfa(
+  private long searchForwardDfa(
       Dfa dfa, InputScanner scanner, int startPos, boolean anchored, boolean longest) {
     return searchForwardDfa(dfa, scanner, startPos, anchored, longest, false);
   }
 
-  private Dfa.SearchResult searchForwardDfa(
+  private long searchForwardDfa(
       Dfa dfa,
       InputScanner scanner,
       int startPos,
       boolean anchored,
       boolean longest,
       boolean startPositionPreselected) {
-    Dfa.SearchResult result =
+    long result =
         forwardDfaSearch(dfa, scanner, startPos, anchored, longest, startPositionPreselected);
     DiagnosticOperation activeDiagnostics = diagnosticOperation;
     if (activeDiagnostics != null) {
@@ -290,7 +289,7 @@ public final class Matcher implements MatchResult {
   }
 
   /** Runs a forward DFA search that continues from, and updates, {@link #startBackoff}. */
-  private Dfa.SearchResult forwardDfaSearch(
+  private long forwardDfaSearch(
       Dfa dfa,
       InputScanner scanner,
       int startPos,
@@ -300,8 +299,9 @@ public final class Matcher implements MatchResult {
     if (WorkCounterConfig.ENABLED) {
       RouteTrace.enter(RouteStage.FWD);
     }
-    Dfa.SearchResult result =
-        dfa.doSearch(scanner, startPos, anchored, longest, startPositionPreselected, startBackoff);
+    long result =
+        dfa.searchPacked(
+            scanner, startPos, anchored, longest, startPositionPreselected, startBackoff);
     startBackoff = dfa.startBackoff();
     recordDfaFindScan(scanner, startPos, dfa.lastSearchStop(), dfa.nativeScanUnits());
     return result;
@@ -398,14 +398,14 @@ public final class Matcher implements MatchResult {
     }
   }
 
-  private Dfa.SearchResult searchReverseDfa(
+  private long searchReverseDfa(
       Dfa dfa,
       InputScanner scanner,
       int endPos,
       int startLimit,
       boolean anchored,
       boolean longest) {
-    Dfa.SearchResult result = dfa.doSearchReverse(scanner, endPos, startLimit, anchored, longest);
+    long result = dfa.searchReversePacked(scanner, endPos, startLimit, anchored, longest);
     DiagnosticOperation activeDiagnostics = diagnosticOperation;
     if (activeDiagnostics != null) {
       activeDiagnostics.accumulator().incrementReverseDfaSearchCount();
@@ -414,8 +414,8 @@ public final class Matcher implements MatchResult {
     return result;
   }
 
-  private void diagnosticDfaBudget(Dfa.SearchResult result) {
-    if (result == null) {
+  private void diagnosticDfaBudget(long result) {
+    if (Dfa.isBailed(result)) {
       diagnosticDecision(
           MatchStrategy.DFA, StrategyDisposition.FALLBACK, StrategyReason.DFA_BUDGET_EXCEEDED);
     }
@@ -1092,17 +1092,17 @@ public final class Matcher implements MatchResult {
     }
     Prog prog = parentPattern.prog();
     diagnosticParticipation(MatchStrategy.DFA, StrategyRole.REJECT_PREFILTER);
-    Dfa.SearchResult forward =
+    long forward =
         searchForwardDfa(
             dfa(false), scanner, start, prog.anchorStart(), false, startPositionPreselected);
-    if (forward == null) {
+    if (Dfa.isBailed(forward)) {
       return DFA_BOUNDS_UNDECIDED;
     }
-    if (!forward.matched()) {
+    if (!Dfa.isMatched(forward)) {
       diagnosticBoundary(MatchStrategy.DFA);
       return DFA_BOUNDS_NO_MATCH;
     }
-    int end = forward.pos();
+    int end = Dfa.resultPos(forward);
     if (end <= start) {
       // The leftmost-first match ends at start, so it is empty and starts there too.
       return emptyMatchDecides ? packPositions(start, start) : DFA_BOUNDS_UNDECIDED;
@@ -1157,9 +1157,9 @@ public final class Matcher implements MatchResult {
     }
     if (exactCandidate) {
       diagnosticParticipation(MatchStrategy.DFA, StrategyRole.CANDIDATE_VERIFICATION);
-      Dfa.SearchResult anchored = searchForwardDfa(dfa(false), scanner, startLimit, true, false);
-      if (anchored != null && anchored.matched()) {
-        return packPositions(startLimit, anchored.pos());
+      long anchored = searchForwardDfa(dfa(false), scanner, startLimit, true, false);
+      if (!Dfa.isBailed(anchored) && Dfa.isMatched(anchored)) {
+        return packPositions(startLimit, Dfa.resultPos(anchored));
       }
     }
     Dfa reverse = canUseReverseDfa() ? reverseDfa() : null;
@@ -1167,18 +1167,18 @@ public final class Matcher implements MatchResult {
       return DFA_BOUNDS_UNDECIDED;
     }
     diagnosticParticipation(MatchStrategy.DFA, StrategyRole.CANDIDATE_VERIFICATION);
-    Dfa.SearchResult result = searchReverseDfa(reverse, scanner, end, startLimit, true, true);
-    if (result == null || !result.matched()) {
+    long result = searchReverseDfa(reverse, scanner, end, startLimit, true, true);
+    if (Dfa.isBailed(result) || !Dfa.isMatched(result)) {
       return DFA_BOUNDS_UNDECIDED;
     }
-    if (result.ambiguous()) {
+    if (Dfa.isAmbiguous(result)) {
       diagnosticDecision(
           MatchStrategy.DFA,
           StrategyDisposition.BYPASSED,
           StrategyReason.AUTHORITATIVE_BOUNDS_REQUIRED);
       return DFA_BOUNDS_UNDECIDED;
     }
-    return packPositions(result.pos(), end);
+    return packPositions(Dfa.resultPos(result), end);
   }
 
   /**
@@ -1330,7 +1330,7 @@ public final class Matcher implements MatchResult {
     if (scanInfo.isAscii()) {
       int idx = activeScanner().indexOfCharClass(scanInfo, fromIndex);
       if (idx >= 0) {
-        return applyFullMatchResult(new int[] {idx, idx + 1});
+        return applyGroupZeroMatchResult(idx, idx + 1);
       }
       return applyFailedMatchResult();
     }
@@ -1347,7 +1347,7 @@ public final class Matcher implements MatchResult {
           text != null
               ? idx + Character.charCount(text.codePointAt(idx))
               : InputScanner.position(activeScanner().decodeForward(idx));
-      return applyFullMatchResult(new int[] {idx, end});
+      return applyGroupZeroMatchResult(idx, end);
     }
     return applyFailedMatchResult();
   }
@@ -1853,16 +1853,16 @@ public final class Matcher implements MatchResult {
     // Medium path: use DFA to check if a full match exists.
     if (!preferCaptureEngine && enginePathOptions().dfa() && parentPattern.forwardDfaSupported()) {
       diagnosticParticipation(MatchStrategy.DFA, StrategyRole.REJECT_PREFILTER);
-      Dfa.SearchResult dfaResult = searchForwardDfa(dfa(true), scanner, true, true);
-      if (dfaResult != null && !dfaResult.matched()) {
+      long dfaResult = searchForwardDfa(dfa(true), scanner, true, true);
+      if (!Dfa.isBailed(dfaResult) && !Dfa.isMatched(dfaResult)) {
         diagnosticBoundary(MatchStrategy.DFA);
         return applyFailedMatchResult();
       }
-      if (dfaResult != null && dfaResult.pos() != scanner.length()) {
+      if (!Dfa.isBailed(dfaResult) && Dfa.resultPos(dfaResult) != scanner.length()) {
         diagnosticBoundary(MatchStrategy.DFA);
         return applyFailedMatchResult();
       }
-      if (dfaResult != null) {
+      if (!Dfa.isBailed(dfaResult)) {
         // Empty-stop changes ordered paths and captures, not full-match existence: remove empty
         // iterations before later iterations while retaining the minimum. Input positions and
         // assertion context are unchanged, and captures cannot affect recognition in our dialect.
@@ -1871,10 +1871,8 @@ public final class Matcher implements MatchResult {
         diagnosticBoundary(MatchStrategy.DFA);
         return applyDeferredMatchResult(0, scanner.length(), prog.numCaptures(), true, true);
       }
-      if (dfaResult == null) {
-        diagnosticDecision(
-            MatchStrategy.DFA, StrategyDisposition.FALLBACK, StrategyReason.DFA_BUDGET_EXCEEDED);
-      }
+      diagnosticDecision(
+          MatchStrategy.DFA, StrategyDisposition.FALLBACK, StrategyReason.DFA_BUDGET_EXCEEDED);
     }
 
     // Slow path: try BitState (faster than NFA for small texts), then NFA.
@@ -1995,20 +1993,23 @@ public final class Matcher implements MatchResult {
     // Medium path: use DFA to check if an anchored match exists.
     if (!preferCaptureEngine && enginePathOptions().dfa() && parentPattern.forwardDfaSupported()) {
       diagnosticParticipation(MatchStrategy.DFA, StrategyRole.REJECT_PREFILTER);
-      Dfa.SearchResult dfaResult = searchForwardDfa(dfa(false), scanner, true, false);
-      if (dfaResult != null && !dfaResult.matched()) {
+      long dfaResult = searchForwardDfa(dfa(false), scanner, true, false);
+      if (!Dfa.isBailed(dfaResult) && !Dfa.isMatched(dfaResult)) {
         diagnosticBoundary(MatchStrategy.DFA);
         return applyFailedMatchResult();
       }
-      if (dfaResult != null && parentPattern.dfaGroupZeroReliable()) {
+      if (!Dfa.isBailed(dfaResult) && parentPattern.dfaGroupZeroReliable()) {
         diagnosticBoundary(MatchStrategy.DFA);
-        return applyDeferredMatchResult(0, dfaResult.pos(), prog.numCaptures(), true, false);
+        return applyDeferredMatchResult(
+            0, Dfa.resultPos(dfaResult), prog.numCaptures(), true, false);
       }
-      if (dfaResult == null) {
+      if (Dfa.isBailed(dfaResult)) {
         diagnosticDecision(
             MatchStrategy.DFA, StrategyDisposition.FALLBACK, StrategyReason.DFA_BUDGET_EXCEEDED);
       }
-      if (dfaResult != null && dfaResult.matched() && !parentPattern.dfaGroupZeroReliable()) {
+      if (!Dfa.isBailed(dfaResult)
+          && Dfa.isMatched(dfaResult)
+          && !parentPattern.dfaGroupZeroReliable()) {
         diagnosticDecision(
             MatchStrategy.DFA,
             StrategyDisposition.BYPASSED,
@@ -2668,13 +2669,14 @@ public final class Matcher implements MatchResult {
       diagnosticBoundary(MatchStrategy.DFA);
       return applyDeferredMatchResult(start, scanner.length(), prog.numCaptures(), true, false);
     }
-    Dfa.SearchResult result = searchForwardEndAnchoredCandidate(scanner, start);
-    if (result != null) {
-      if (!result.matched()) {
+    long result = searchForwardEndAnchoredCandidate(scanner, start);
+    if (!Dfa.isBailed(result)) {
+      if (!Dfa.isMatched(result)) {
         return false;
       }
       diagnosticBoundary(MatchStrategy.DFA);
-      return applyDeferredMatchResult(start, result.pos(), prog.numCaptures(), true, false);
+      return applyDeferredMatchResult(
+          start, Dfa.resultPos(result), prog.numCaptures(), true, false);
     }
     int[] exact =
         searchWithBitStateOrNfa(
@@ -2709,11 +2711,11 @@ public final class Matcher implements MatchResult {
     return true;
   }
 
-  private Dfa.SearchResult searchForwardEndAnchoredCandidate(InputScanner scanner, int start) {
+  private long searchForwardEndAnchoredCandidate(InputScanner scanner, int start) {
     if (!parentPattern.shouldUseDfaEndVerification(scanner.length() - start)
         || !canUseForwardDfa()
         || !parentPattern.dfaGroupZeroReliable()) {
-      return null;
+      return Dfa.RESULT_BAILED;
     }
     diagnosticParticipation(MatchStrategy.DFA, StrategyRole.CANDIDATE_VERIFICATION);
     return searchForwardDfa(dfa(false), scanner, start, true, false);
@@ -2784,16 +2786,16 @@ public final class Matcher implements MatchResult {
       diagnostics.participate(MatchStrategy.DFA, StrategyRole.REJECT_PREFILTER);
       diagnostics.incrementForwardDfaSearchCount();
     }
-    Dfa.SearchResult result =
+    long result =
         parentPattern
             .forwardExistenceDfa()
-            .searchExists(scanner, start, false, preselected, AdaptiveBackoff.NEUTRAL);
-    if (result == null) {
-      diagnosticDfaBudget(null);
+            .searchExistsPacked(scanner, start, false, preselected, AdaptiveBackoff.NEUTRAL);
+    if (Dfa.isBailed(result)) {
+      diagnosticDfaBudget(result);
       return 0;
     }
     diagnosticBoundary(MatchStrategy.DFA);
-    if (!result.matched()) {
+    if (!Dfa.isMatched(result)) {
       applyFailedMatchResult();
       return -1;
     }
@@ -2962,12 +2964,10 @@ public final class Matcher implements MatchResult {
     }
 
     // Use the first-match DFA to check if a match exists in the remaining text.
-    Dfa.SearchResult fwdResult;
-    if (!options.dfa() || !parentPattern.forwardDfaSupported()) {
-      fwdResult = null;
-    } else {
+    int fwdEnd = -1;
+    if (options.dfa() && parentPattern.forwardDfaSupported()) {
       diagnosticParticipation(MatchStrategy.DFA, StrategyRole.REJECT_PREFILTER);
-      fwdResult =
+      long fwdResult =
           searchForwardDfa(
               dfa(false),
               scanner,
@@ -2975,20 +2975,19 @@ public final class Matcher implements MatchResult {
               prog.anchorStart(),
               false,
               startPositionPreselected);
-      if (fwdResult != null && !fwdResult.matched()) {
-        diagnosticBoundary(MatchStrategy.DFA);
-        return applyFailedMatchResult();
-      }
-      if (fwdResult == null) {
+      if (Dfa.isBailed(fwdResult)) {
         diagnosticDecision(
             MatchStrategy.DFA, StrategyDisposition.FALLBACK, StrategyReason.DFA_BUDGET_EXCEEDED);
+      } else if (!Dfa.isMatched(fwdResult)) {
+        diagnosticBoundary(MatchStrategy.DFA);
+        return applyFailedMatchResult();
+      } else {
+        fwdEnd = Dfa.resultPos(fwdResult);
       }
     }
 
-    if (fwdResult != null
-        && fwdResult.matched()
-        && shouldDeferNullableFind(regionActive, prog, options)) {
-      return deferNullableFind(effectiveStart, fwdResult.pos());
+    if (fwdEnd >= 0 && shouldDeferNullableFind(regionActive, prog, options)) {
+      return deferNullableFind(effectiveStart, fwdEnd);
     }
 
     // The DFA sandwich starts with a reliable nonempty match end, from which groupZeroFromEnd
@@ -2997,11 +2996,9 @@ public final class Matcher implements MatchResult {
     // view before restoring the original input and capture offsets.
     if (options.dfa()
         && (!regionActive || independentRegion)
-        && fwdResult != null
-        && fwdResult.pos() > effectiveStart
+        && fwdEnd > effectiveStart
         && parentPattern.dfaGroupZeroReliable()) {
-      long bounds =
-          groupZeroFromEnd(scanner, effectiveStart, fwdResult.pos(), literalPrefixCandidateStart);
+      long bounds = groupZeroFromEnd(scanner, effectiveStart, fwdEnd, literalPrefixCandidateStart);
       if (bounds >= 0) {
         diagnosticBoundary(MatchStrategy.DFA);
         return applyDeferredMatchResult(
@@ -3009,7 +3006,7 @@ public final class Matcher implements MatchResult {
       }
     }
 
-    if (fwdResult != null && fwdResult.matched() && !parentPattern.dfaGroupZeroReliable()) {
+    if (fwdEnd >= 0 && !parentPattern.dfaGroupZeroReliable()) {
       diagnosticDecision(
           MatchStrategy.DFA,
           StrategyDisposition.BYPASSED,
@@ -3017,10 +3014,7 @@ public final class Matcher implements MatchResult {
     }
 
     return selectFindWithExactEngine(
-        scanner,
-        effectiveStart,
-        !regionActive || independentRegion,
-        fwdResult != null && fwdResult.matched() ? fwdResult.pos() : -1);
+        scanner, effectiveStart, !regionActive || independentRegion, fwdEnd);
   }
 
   /** Returns null when neither the deferred reverse probe nor the memo finishes the search. */
@@ -3132,9 +3126,7 @@ public final class Matcher implements MatchResult {
       // As in findNextStringStartCandidate, an unanchored rejection at the inner candidate rules
       // out every expanded start.
       diagnosticParticipation(MatchStrategy.DFA, StrategyRole.CANDIDATE_VERIFICATION);
-      Dfa.SearchResult result =
-          searchForwardDfa(dfa(false), scanner, innerMatch, false, false, true);
-      if (result != null && !result.matched()) {
+      if (Dfa.isNoMatch(searchForwardDfa(dfa(false), scanner, innerMatch, false, false, true))) {
         diagnosticBoundary(MatchStrategy.DFA);
         return -1;
       }
@@ -3207,9 +3199,7 @@ public final class Matcher implements MatchResult {
       // expanded start therefore has a suffix matching from an inner candidate. An unanchored
       // rejection here rules out all later starts without traversing the leading run backward.
       diagnosticParticipation(MatchStrategy.DFA, StrategyRole.CANDIDATE_VERIFICATION);
-      Dfa.SearchResult result =
-          searchForwardDfa(dfa(false), scanner, innerMatch, false, false, true);
-      if (result != null && !result.matched()) {
+      if (Dfa.isNoMatch(searchForwardDfa(dfa(false), scanner, innerMatch, false, false, true))) {
         diagnosticBoundary(MatchStrategy.DFA);
         return -1;
       }
@@ -3968,12 +3958,21 @@ public final class Matcher implements MatchResult {
    */
   @Override
   public String group(int group) {
-    int s = start(group);
-    int e = end(group);
+    checkMatch();
+    checkGroup(group);
+    if (group != 0) {
+      recordInnerCaptureDemand();
+      if (!capturesResolved) {
+        resolveCaptures();
+      }
+    } else if (!groupZeroResolved) {
+      resolveMatchBounds();
+    }
+    int s = groups[2 * group];
     if (s == -1) {
       return null;
     }
-    return text.substring(s, e);
+    return text.substring(s, groups[2 * group + 1]);
   }
 
   /**
@@ -5015,7 +5014,7 @@ public final class Matcher implements MatchResult {
         try {
           compiledTemplate = template.get();
         } catch (IllegalArgumentException | IndexOutOfBoundsException e) {
-          applyFullMatchResult(new int[] {firstMatchStart, firstMatchEnd});
+          applyGroupZeroMatchResult(firstMatchStart, firstMatchEnd);
           throw e;
         }
         if (compiledTemplate.length != 1
@@ -5026,7 +5025,7 @@ public final class Matcher implements MatchResult {
         if (WorkCounterConfig.ENABLED) {
           RouteTrace.enter(ccMatch != null ? RouteStage.CLASS_RUN : RouteStage.SINGLE_CLASS);
         }
-        applyFullMatchResult(new int[] {firstMatchStart, firstMatchEnd});
+        applyGroupZeroMatchResult(firstMatchStart, firstMatchEnd);
         repText = literalSeg.text();
       }
 
@@ -5054,7 +5053,7 @@ public final class Matcher implements MatchResult {
     sb.append(text, appendPos, textLen);
 
     if (limit == 1) {
-      applyFullMatchResult(new int[] {firstMatchStart, firstMatchEnd});
+      applyGroupZeroMatchResult(firstMatchStart, firstMatchEnd);
     } else {
       previousMatchEnd = appendPos;
       searchFrom = appendPos;
@@ -5087,7 +5086,7 @@ public final class Matcher implements MatchResult {
       firstMatchEnd += Character.charCount(cp);
     }
 
-    applyFullMatchResult(new int[] {0, firstMatchEnd});
+    applyGroupZeroMatchResult(0, firstMatchEnd);
     ReplacementSegment[] compiledTemplate = template.get();
     if (compiledTemplate.length != 1
         || !(compiledTemplate[0] instanceof ReplacementSegment.Literal literalSeg)) {
@@ -5517,18 +5516,19 @@ public final class Matcher implements MatchResult {
     if (revDfa == null) {
       return false;
     }
-    Dfa.SearchResult revResult =
+    long revResult =
         searchReverseDfa(revDfa, scanner, deferredMatchEnd, deferredMatchStart, true, true);
-    if (revResult == null || !revResult.matched() || revResult.ambiguous()) {
+    if (Dfa.isBailed(revResult) || !Dfa.isMatched(revResult) || Dfa.isAmbiguous(revResult)) {
       return false;
     }
-    int matchStart = revResult.pos();
+    int matchStart = Dfa.resultPos(revResult);
     if (prog.hasTextAnchor()) {
-      Dfa.SearchResult exactEnd = searchForwardDfa(dfa(false), scanner, matchStart, true, false);
-      if (exactEnd == null || !exactEnd.matched()) {
+      long exactEnd = searchForwardDfa(dfa(false), scanner, matchStart, true, false);
+      if (Dfa.isBailed(exactEnd) || !Dfa.isMatched(exactEnd)) {
         return false;
       }
-      return applyDeferredMatchResult(matchStart, exactEnd.pos(), prog.numCaptures(), true, false);
+      return applyDeferredMatchResult(
+          matchStart, Dfa.resultPos(exactEnd), prog.numCaptures(), true, false);
     }
     return applyDeferredMatchResult(matchStart, deferredMatchEnd, prog.numCaptures(), true, false);
   }
@@ -5730,14 +5730,14 @@ public final class Matcher implements MatchResult {
     if (diagnostics != null) {
       diagnostics.incrementReverseDfaSearchCount();
     }
-    Dfa.SearchResult rev =
-        revDfa.doSearchReverse(scanner, deferredMatchEnd, deferredMatchStart, true, false);
-    if (rev != null
-        && rev.matched()
-        && !rev.ambiguous()
-        && rev.pos() > deferredMatchStart
-        && scanner.isCodePointBoundary(rev.pos())) {
-      return rev.pos();
+    long rev =
+        revDfa.searchReversePacked(scanner, deferredMatchEnd, deferredMatchStart, true, false);
+    if (!Dfa.isBailed(rev)
+        && Dfa.isMatched(rev)
+        && !Dfa.isAmbiguous(rev)
+        && Dfa.resultPos(rev) > deferredMatchStart
+        && scanner.isCodePointBoundary(Dfa.resultPos(rev))) {
+      return Dfa.resultPos(rev);
     }
     return deferredMatchStart;
   }
@@ -6553,10 +6553,10 @@ public final class Matcher implements MatchResult {
       if (parentPattern.endAnchoredStartHasExactEnd(scanner)) {
         return packPositions(endAnchoredStart, scanner.length());
       }
-      Dfa.SearchResult dfaResult = searchForwardEndAnchoredCandidate(scanner, endAnchoredStart);
-      if (dfaResult != null) {
-        return dfaResult.matched()
-            ? packPositions(endAnchoredStart, dfaResult.pos())
+      long dfaResult = searchForwardEndAnchoredCandidate(scanner, endAnchoredStart);
+      if (!Dfa.isBailed(dfaResult)) {
+        return Dfa.isMatched(dfaResult)
+            ? packPositions(endAnchoredStart, Dfa.resultPos(dfaResult))
             : END_ANCHORED_UNRESOLVED;
       }
       int[] exact =

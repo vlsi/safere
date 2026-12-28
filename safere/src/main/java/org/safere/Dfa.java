@@ -12,7 +12,9 @@ import static org.safere.DfaCacheBudget.STATE_OVERHEAD_BYTES;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Lazy DFA execution engine. Builds DFA states on demand from the compiled NFA program using the
@@ -46,6 +48,74 @@ final class Dfa {
     SearchResult(boolean matched, int pos, boolean ambiguous) {
       this(matched, pos, ambiguous, false);
     }
+  }
+
+  /** Packed search result indicating DFA state-budget bailout (sign bit set: {@code r < 0}). */
+  static final long RESULT_BAILED = Long.MIN_VALUE;
+
+  /** Packed search result bit: a match was found. */
+  private static final long RESULT_MATCHED = 1L << 32;
+
+  /** Packed search result bit: reverse match start may be ambiguous. */
+  private static final long RESULT_AMBIGUOUS = 1L << 33;
+
+  /** Packed search result bit: speculative reverse scan hit its input-unit cutoff. */
+  private static final long RESULT_SCAN_LIMIT_REACHED = 1L << 34;
+
+  /** Packed search result representing a definite non-match ({@code matched = false, pos = -1}). */
+  static final long RESULT_NO_MATCH = 0x0000_0000_FFFF_FFFFL;
+
+  static boolean isBailed(long result) {
+    return result < 0L;
+  }
+
+  static boolean isMatched(long result) {
+    return (result & RESULT_MATCHED) != 0L;
+  }
+
+  /** Returns true if {@code result} is a definite non-match (neither bailed nor matched). */
+  static boolean isNoMatch(long result) {
+    return result >= 0L && (result & RESULT_MATCHED) == 0L;
+  }
+
+  static int resultPos(long result) {
+    return (int) result;
+  }
+
+  static boolean isAmbiguous(long result) {
+    return (result & RESULT_AMBIGUOUS) != 0L;
+  }
+
+  static boolean isScanLimitReached(long result) {
+    return (result & RESULT_SCAN_LIMIT_REACHED) != 0L;
+  }
+
+  static SearchResult unpackResult(long result) {
+    if (isBailed(result)) {
+      return null;
+    }
+    return new SearchResult(
+        isMatched(result), resultPos(result), isAmbiguous(result), isScanLimitReached(result));
+  }
+
+  private static long packMatch(int pos) {
+    return RESULT_MATCHED | (pos & 0xFFFF_FFFFL);
+  }
+
+  private static long packResult(boolean matched, int pos) {
+    return matched ? (RESULT_MATCHED | (pos & 0xFFFF_FFFFL)) : RESULT_NO_MATCH;
+  }
+
+  private static long packReverseResult(
+      boolean matched, int pos, boolean ambiguous, boolean scanLimitReached) {
+    long packed = matched ? (RESULT_MATCHED | (pos & 0xFFFF_FFFFL)) : RESULT_NO_MATCH;
+    if (ambiguous) {
+      packed |= RESULT_AMBIGUOUS;
+    }
+    if (scanLimitReached) {
+      packed |= RESULT_SCAN_LIMIT_REACHED;
+    }
+    return packed;
   }
 
   /** Cursor and accumulated match information from a cached reverse scan. */
@@ -733,11 +803,31 @@ final class Dfa {
     transitions[from.id * numClasses + cls] = entry;
   }
 
+  /** Shared ASCII line-terminator boundary bits for code points 0..63 ({@code \n}, {@code \r}). */
+  private static final long LINE_BOUNDARY_ASCII0 =
+      (1L << 0x0A) | (1L << 0x0B) | (1L << 0x0D) | (1L << 0x0E);
+
+  /** Shared ASCII word-character boundary bits for code points 0..63 ({@code 0-9}). */
+  private static final long WORD_BOUNDARY_ASCII0 = (1L << 0x30) | (1L << 0x3A);
+
   /**
-   * Collects all code point range boundaries from the program's CHAR_RANGE instructions. The
-   * boundaries define equivalence classes: code points within the same interval between consecutive
-   * boundaries have identical consuming-instruction behavior. Unicode word-boundary programs
-   * additionally split these intervals by word membership in {@link #buildSetup}.
+   * Shared ASCII word-character boundary bits for code points 64..127 ({@code A-Z}, {@code _},
+   * {@code a-z}).
+   */
+  private static final long WORD_BOUNDARY_ASCII1 =
+      (1L << (0x41 - 64))
+          | (1L << (0x5B - 64))
+          | (1L << (0x5F - 64))
+          | (1L << (0x60 - 64))
+          | (1L << (0x61 - 64))
+          | (1L << (0x7B - 64));
+
+  /**
+   * Collects all code point range boundaries from the program's CHAR_RANGE and CHAR_CLASS
+   * instructions. The boundaries define equivalence classes: code points within the same interval
+   * between consecutive boundaries have identical consuming-instruction behavior. Unicode
+   * word-boundary programs additionally split these intervals by word membership in {@link
+   * #buildSetup}.
    *
    * <p>When the program contains word-boundary assertions ({@code \b} or {@code \B}), additional
    * boundaries are added at the edges of the word-character ranges ({@code [A-Za-z0-9_]}) so that
@@ -747,27 +837,132 @@ final class Dfa {
    */
   @ColdPath("Runs once per program.")
   static int[] buildBoundaries(Prog prog) {
-    IntArrayList bounds = new IntArrayList();
-    bounds.add(0);
-    bounds.add(Utils.MAX_RUNE + 1);
+    long ascii0 = 1L; // boundary 0 is always included
+    long ascii1 = 0L;
+    boolean bound128 = false;
+    IntArrayList nonAscii = null;
     boolean hasWordBoundary = false;
     boolean hasLineBoundary = false;
+    boolean frozen = prog.isFrozen();
+    int lastFoldLo = -1;
+    int lastFoldHi = -1;
+    int[] lastClassRanges = null;
+    IdentityHashMap<int[], Boolean> seenClasses = null;
     for (int i = 0; i < prog.size(); i++) {
       switch (prog.opCode(i)) {
         case InstOp.OP_CHAR_RANGE -> {
           int lo = prog.charRangeLo(i);
           int hi = prog.charRangeHi(i);
-          addRangeBoundaries(bounds, lo, hi);
-          if (prog.foldCase(i)) {
-            addCaseFoldBoundaries(bounds, lo, hi);
+          if (lo < 64) {
+            ascii0 |= 1L << lo;
+          } else if (lo < 128) {
+            ascii1 |= 1L << (lo - 64);
+          } else if (lo == 128) {
+            bound128 = true;
+          } else {
+            if (nonAscii == null) {
+              nonAscii = new IntArrayList();
+            }
+            nonAscii.add(lo);
+          }
+          if (hi < Utils.MAX_RUNE) {
+            int next = hi + 1;
+            if (next < 64) {
+              ascii0 |= 1L << next;
+            } else if (next < 128) {
+              ascii1 |= 1L << (next - 64);
+            } else if (next == 128) {
+              bound128 = true;
+            } else {
+              if (nonAscii == null) {
+                nonAscii = new IntArrayList();
+              }
+              nonAscii.add(next);
+            }
+          }
+          if (prog.foldCase(i) && (lo != lastFoldLo || hi != lastFoldHi)) {
+            lastFoldLo = lo;
+            lastFoldHi = hi;
+            for (int cp = lo; cp <= hi; cp++) {
+              int folded = Inst.simpleFold(cp);
+              while (folded != cp) {
+                if (folded < 64) {
+                  ascii0 |= 1L << folded;
+                } else if (folded < 128) {
+                  ascii1 |= 1L << (folded - 64);
+                } else if (folded == 128) {
+                  bound128 = true;
+                } else {
+                  if (nonAscii == null) {
+                    nonAscii = new IntArrayList();
+                  }
+                  nonAscii.add(folded);
+                }
+                if (folded < Utils.MAX_RUNE) {
+                  int next = folded + 1;
+                  if (next < 64) {
+                    ascii0 |= 1L << next;
+                  } else if (next < 128) {
+                    ascii1 |= 1L << (next - 64);
+                  } else if (next == 128) {
+                    bound128 = true;
+                  } else {
+                    if (nonAscii == null) {
+                      nonAscii = new IntArrayList();
+                    }
+                    nonAscii.add(next);
+                  }
+                }
+                folded = Inst.simpleFold(folded);
+              }
+            }
           }
         }
         case InstOp.OP_CHAR_CLASS -> {
-          int[] ranges = prog.charClassRanges(i);
-          for (int j = 0; j < ranges.length; j += 2) {
-            bounds.add(ranges[j]);
-            if (ranges[j + 1] < Utils.MAX_RUNE) {
-              bounds.add(ranges[j + 1] + 1);
+          if (!frozen) {
+            int[] ranges = prog.charClassRanges(i);
+            if (!sameReference(ranges, lastClassRanges)) {
+              if (lastClassRanges != null) {
+                if (seenClasses == null) {
+                  seenClasses = new IdentityHashMap<>(8);
+                  seenClasses.put(lastClassRanges, Boolean.TRUE);
+                }
+                if (seenClasses.put(ranges, Boolean.TRUE) != null) {
+                  continue;
+                }
+              }
+              lastClassRanges = ranges;
+              for (int j = 0; j < ranges.length; j += 2) {
+                int lo = ranges[j];
+                if (lo < 64) {
+                  ascii0 |= 1L << lo;
+                } else if (lo < 128) {
+                  ascii1 |= 1L << (lo - 64);
+                } else if (lo == 128) {
+                  bound128 = true;
+                } else {
+                  if (nonAscii == null) {
+                    nonAscii = new IntArrayList();
+                  }
+                  nonAscii.add(lo);
+                }
+                int hi = ranges[j + 1];
+                if (hi < Utils.MAX_RUNE) {
+                  int next = hi + 1;
+                  if (next < 64) {
+                    ascii0 |= 1L << next;
+                  } else if (next < 128) {
+                    ascii1 |= 1L << (next - 64);
+                  } else if (next == 128) {
+                    bound128 = true;
+                  } else {
+                    if (nonAscii == null) {
+                      nonAscii = new IntArrayList();
+                    }
+                    nonAscii.add(next);
+                  }
+                }
+              }
             }
           }
         }
@@ -791,56 +986,88 @@ final class Dfa {
         default -> {}
       }
     }
+    if (frozen) {
+      // Frozen programs deduplicate OP_CHAR_CLASS range tables by identity in packFrozen(), so
+      // iterating the table visits each distinct class once regardless of repeat unrolling.
+      int classCount = prog.distinctCharClassCount();
+      for (int c = 0; c < classCount; c++) {
+        int[] ranges = prog.distinctCharClassRanges(c);
+        for (int j = 0; j < ranges.length; j += 2) {
+          int lo = ranges[j];
+          if (lo < 64) {
+            ascii0 |= 1L << lo;
+          } else if (lo < 128) {
+            ascii1 |= 1L << (lo - 64);
+          } else if (lo == 128) {
+            bound128 = true;
+          } else {
+            if (nonAscii == null) {
+              nonAscii = new IntArrayList();
+            }
+            nonAscii.add(lo);
+          }
+          int hi = ranges[j + 1];
+          if (hi < Utils.MAX_RUNE) {
+            int next = hi + 1;
+            if (next < 64) {
+              ascii0 |= 1L << next;
+            } else if (next < 128) {
+              ascii1 |= 1L << (next - 64);
+            } else if (next == 128) {
+              bound128 = true;
+            } else {
+              if (nonAscii == null) {
+                nonAscii = new IntArrayList();
+              }
+              nonAscii.add(next);
+            }
+          }
+        }
+      }
+    }
     if (hasLineBoundary) {
       // Line terminator characters trigger BEGIN_LINE (at the position after them) and
       // END_LINE (at their position). Give each its own equivalence class so the DFA can
       // cache different transitions for line terminators vs other characters.
-      bounds.add(0x0A); // '\n'
-      bounds.add(0x0B); // '\n' + 1
-      bounds.add(0x0D); // '\r'
-      bounds.add(0x0E); // '\r' + 1
+      ascii0 |= LINE_BOUNDARY_ASCII0;
+      if (nonAscii == null) {
+        nonAscii = new IntArrayList();
+      }
       // Additional JDK line terminators: \u0085, \u2028, \u2029
-      bounds.add(0x0085); // NEXT LINE
-      bounds.add(0x0086); // NEXT LINE + 1
-      bounds.add(0x2028); // LINE SEPARATOR
-      bounds.add(0x202A); // PARAGRAPH SEPARATOR + 1 (covers both \u2028 and \u2029)
+      nonAscii.add(0x0085); // NEXT LINE
+      nonAscii.add(0x0086); // NEXT LINE + 1
+      nonAscii.add(0x2028); // LINE SEPARATOR
+      nonAscii.add(0x202A); // PARAGRAPH SEPARATOR + 1 (covers both \u2028 and \u2029)
     }
     if (hasWordBoundary) {
       // Add boundaries at the edges of word-character ranges [0-9A-Za-z_].
-      bounds.add(0x30); // '0'
-      bounds.add(0x3A); // '9' + 1
-      bounds.add(0x41); // 'A'
-      bounds.add(0x5B); // 'Z' + 1
-      bounds.add(0x5F); // '_'
-      bounds.add(0x60); // '_' + 1
-      bounds.add(0x61); // 'a'
-      bounds.add(0x7B); // 'z' + 1
+      ascii0 |= WORD_BOUNDARY_ASCII0;
+      ascii1 |= WORD_BOUNDARY_ASCII1;
     }
-    return bounds.toSortedUniqueArray();
-  }
-
-  /** Adds boundaries for a [lo, hi] code point range. */
-  private static void addRangeBoundaries(IntArrayList bounds, int lo, int hi) {
-    bounds.add(lo);
-    if (hi < Utils.MAX_RUNE) {
-      bounds.add(hi + 1);
+    int asciiCount = Long.bitCount(ascii0) + Long.bitCount(ascii1) + (bound128 ? 1 : 0);
+    int[] sortedNonAscii = nonAscii != null ? nonAscii.toSortedUniqueArray() : null;
+    int nonAsciiLen = sortedNonAscii != null ? sortedNonAscii.length : 0;
+    int[] result = new int[asciiCount + nonAsciiLen + 1];
+    int idx = 0;
+    long bits = ascii0;
+    while (bits != 0) {
+      result[idx++] = Long.numberOfTrailingZeros(bits);
+      bits &= bits - 1;
     }
-  }
-
-  /**
-   * Adds boundaries for all case-fold equivalents of each code point in [lo, hi]. When a CHAR_RANGE
-   * instruction has the fold-case flag, characters outside [lo, hi] that fold into the range must
-   * have their own equivalence classes so the DFA doesn't conflate them with non-matching
-   * characters in the same class.
-   */
-  private static void addCaseFoldBoundaries(IntArrayList bounds, int lo, int hi) {
-    for (int cp = lo; cp <= hi; cp++) {
-      int folded = Inst.simpleFold(cp);
-      while (folded != cp) {
-        addRangeBoundaries(bounds, folded, folded);
-        folded = Inst.simpleFold(folded);
-      }
+    bits = ascii1;
+    while (bits != 0) {
+      result[idx++] = 64 + Long.numberOfTrailingZeros(bits);
+      bits &= bits - 1;
     }
+    if (bound128) {
+      result[idx++] = 128;
+    }
+    if (sortedNonAscii != null) {
+      System.arraycopy(sortedNonAscii, 0, result, idx, nonAsciiLen);
+      idx += nonAsciiLen;
+    }
+    result[idx] = Utils.MAX_RUNE + 1;
+    return result;
   }
 
   /**
@@ -870,14 +1097,26 @@ final class Dfa {
     return (LowUnicodeWordChars.BITS[cp >>> 6] & (1L << cp)) != 0;
   }
 
+  /** Compares two {@code int[]} range arrays by identity (arrays inherit {@link Object#equals}). */
+  private static boolean sameReference(Object a, Object b) {
+    return Objects.equals(a, b);
+  }
+
+  /** Shared all-zero table for programs with a single class below {@link #LOW_LIMIT}. */
+  private static final int[] ALL_ZERO_LOW_CLASS_MAP = new int[LOW_LIMIT];
+
   /**
    * Builds the table mapping each code point below {@link #LOW_LIMIT} to its equivalence class, one
    * fill per interval. This avoids binary search for the most common characters.
    */
   private static int[] buildLowClassMap(int[] boundaries, boolean splitUnicodeWordClasses) {
+    if (!splitUnicodeWordClasses && (boundaries.length <= 1 || boundaries[1] >= LOW_LIMIT)) {
+      return ALL_ZERO_LOW_CLASS_MAP;
+    }
     int[] map = new int[LOW_LIMIT];
     // boundaries[0] is 0, and each interval [boundaries[i], boundaries[i + 1]) is class i.
-    for (int i = 0; i < boundaries.length && boundaries[i] < LOW_LIMIT; i++) {
+    // Interval 0 is already zero-initialized.
+    for (int i = 1; i < boundaries.length && boundaries[i] < LOW_LIMIT; i++) {
       int end = i + 1 < boundaries.length ? Math.min(boundaries[i + 1], LOW_LIMIT) : LOW_LIMIT;
       Arrays.fill(map, boundaries[i], end, i);
     }
@@ -1260,6 +1499,17 @@ final class Dfa {
   }
 
   /**
+   * Records the visited span and releases per-search input state before returning a packed result.
+   */
+  private long completeSearchPacked(long result, int pos) {
+    if (hasGraphemeSemantics) {
+      graphemeContext = null;
+    }
+    recordSearchProgress(pos);
+    return result;
+  }
+
+  /**
    * Builds a missing cached forward transition and, when no acceleration is active, consumes the
    * cached nonmatching run that follows it. Keeps the miss-and-resume path out of {@link
    * #doSearchInternal} so its bytecode size and register allocation stay unaffected. Returns {@code
@@ -1431,10 +1681,39 @@ final class Dfa {
         && text.isCodePointBoundary(startLimit);
   }
 
-  /** Completes a forward search, publishing its final start-acceleration backoff state. */
-  private SearchResult completeForwardSearch(SearchResult result, int pos, long startBackoff) {
+  /** Completes a forward search match, publishing its final start-acceleration backoff state. */
+  private long completeForwardMatch(int matchEnd, int pos, long startBackoff) {
     lastStartBackoff = startBackoff;
-    return completeSearch(result, pos);
+    return completeSearchPacked(packMatch(matchEnd), pos);
+  }
+
+  /** Completes a forward search, publishing its final start-acceleration backoff state. */
+  private long completeForwardResult(boolean matched, int matchEnd, int pos, long startBackoff) {
+    lastStartBackoff = startBackoff;
+    return completeSearchPacked(packResult(matched, matchEnd), pos);
+  }
+
+  /** Completes a bailed forward search, publishing its final start-acceleration backoff state. */
+  private long completeForwardBailout(int pos, long startBackoff) {
+    lastStartBackoff = startBackoff;
+    return completeSearchPacked(RESULT_BAILED, pos);
+  }
+
+  /** Completes a reverse search match. */
+  private long completeReverseMatch(int matchStart, boolean ambiguous, int pos) {
+    return completeSearchPacked(packReverseResult(true, matchStart, ambiguous, false), pos);
+  }
+
+  /** Completes a reverse search. */
+  private long completeReverseResult(
+      boolean matched, int matchStart, boolean ambiguous, boolean scanLimitReached, int pos) {
+    return completeSearchPacked(
+        packReverseResult(matched, matchStart, ambiguous, scanLimitReached), pos);
+  }
+
+  /** Completes a bailed reverse search. */
+  private long completeReverseBailout(int pos) {
+    return completeSearchPacked(RESULT_BAILED, pos);
   }
 
   /**
@@ -2452,8 +2731,9 @@ final class Dfa {
       boolean anchored,
       boolean longest,
       boolean startPositionPreselected) {
-    return doSearchInternal(
-        text, startPos, anchored, longest, startPositionPreselected, AdaptiveBackoff.NEUTRAL);
+    return unpackResult(
+        searchPacked(
+            text, startPos, anchored, longest, startPositionPreselected, AdaptiveBackoff.NEUTRAL));
   }
 
   /**
@@ -2462,6 +2742,34 @@ final class Dfa {
    * input. The updated state is available from {@link #startBackoff()} when this returns.
    */
   SearchResult doSearch(
+      InputScanner text,
+      int startPos,
+      boolean anchored,
+      boolean longest,
+      boolean startPositionPreselected,
+      long startBackoff) {
+    return unpackResult(
+        searchPacked(text, startPos, anchored, longest, startPositionPreselected, startBackoff));
+  }
+
+  /** Allocation-free packed forward DFA search. */
+  long searchPacked(InputScanner text, int startPos, boolean anchored, boolean longest) {
+    return doSearchInternal(text, startPos, anchored, longest, false, AdaptiveBackoff.NEUTRAL);
+  }
+
+  /** Allocation-free packed forward DFA search with preselected-start hint. */
+  long searchPacked(
+      InputScanner text,
+      int startPos,
+      boolean anchored,
+      boolean longest,
+      boolean startPositionPreselected) {
+    return doSearchInternal(
+        text, startPos, anchored, longest, startPositionPreselected, AdaptiveBackoff.NEUTRAL);
+  }
+
+  /** Allocation-free packed forward DFA search with preselected-start hint and backoff state. */
+  long searchPacked(
       InputScanner text,
       int startPos,
       boolean anchored,
@@ -2596,11 +2904,18 @@ final class Dfa {
    *     exceeded its state budget
    */
   SearchResult doSearch(InputScanner text, int startPos, boolean anchored, boolean longest) {
-    return doSearchInternal(text, startPos, anchored, longest, false, AdaptiveBackoff.NEUTRAL);
+    return unpackResult(
+        doSearchInternal(text, startPos, anchored, longest, false, AdaptiveBackoff.NEUTRAL));
   }
 
   /** Returns an accepting witness, without selecting prioritized match bounds. */
   SearchResult searchExists(
+      InputScanner text, int startPos, boolean anchored, boolean preselected, long backoff) {
+    return unpackResult(searchExistsPacked(text, startPos, anchored, preselected, backoff));
+  }
+
+  /** Allocation-free packed existence search. */
+  long searchExistsPacked(
       InputScanner text, int startPos, boolean anchored, boolean preselected, long backoff) {
     if (WorkCounterConfig.ENABLED) {
       RouteTrace.enter(RouteStage.FWD);
@@ -2617,7 +2932,7 @@ final class Dfa {
           "Loop root: the forward DFA search loop, compiled on its own. Its compiled layout is"
               + " tuned, so this cap leaves little headroom. A/B DFA find rows, with clean and"
               + " polluted profiles, before raising this.")
-  private SearchResult doSearchInternal(
+  private long doSearchInternal(
       InputScanner text,
       int startPos,
       boolean anchored,
@@ -2656,7 +2971,7 @@ final class Dfa {
 
     State s = searchStartState(text, startPos, anchored, false);
     if (s == null) {
-      return completeForwardSearch(null, pos, startBackoff);
+      return completeForwardBailout(pos, startBackoff);
     }
 
     boolean matched = false;
@@ -2667,13 +2982,13 @@ final class Dfa {
         matched = true;
         matchEnd = startPos;
         if (!longest && canStopAtFirstMatch(s, text, startPos, needEndMatch)) {
-          return completeForwardSearch(new SearchResult(true, startPos), pos, startBackoff);
+          return completeForwardMatch(startPos, pos, startBackoff);
         }
       }
     }
 
     if (s == deadState) {
-      return completeForwardSearch(new SearchResult(matched, matchEnd), pos, startBackoff);
+      return completeForwardResult(matched, matchEnd, pos, startBackoff);
     }
 
     AcceleratorPolicy activePolicy = startAccelerationPolicy(text, s);
@@ -2736,7 +3051,7 @@ final class Dfa {
         }
         if (nextPos == -1) {
           pos = textLen;
-          return completeForwardSearch(new SearchResult(matched, matchEnd), pos, backoff);
+          return completeForwardResult(matched, matchEnd, pos, backoff);
         }
         backoff =
             AdaptiveBackoff.recordSkip(
@@ -2756,7 +3071,7 @@ final class Dfa {
           }
           s = startStateOrReset(text, pos, anchored, false);
           if (s == null) {
-            return completeForwardSearch(null, pos, backoff);
+            return completeForwardBailout(pos, backoff);
           }
           // Creating a start state, or resetting the cache, can grow or replace the contents of
           // the flat arrays, just like computeNext below.
@@ -2768,12 +3083,12 @@ final class Dfa {
               matched = true;
               matchEnd = pos;
               if (!longest && canStopAtFirstMatch(s, text, pos, needEndMatch)) {
-                return completeForwardSearch(new SearchResult(true, pos), pos, backoff);
+                return completeForwardMatch(pos, pos, backoff);
               }
             }
           }
           if (s == deadState) {
-            return completeForwardSearch(new SearchResult(matched, matchEnd), pos, backoff);
+            return completeForwardResult(matched, matchEnd, pos, backoff);
           }
         }
       }
@@ -2828,7 +3143,7 @@ final class Dfa {
                   (ns.flags & (FLAG_MATCH_BEFORE | FLAG_MATCH_AFTER_DEFERRED)) == FLAG_MATCH_BEFORE;
               int endPos = useBefore ? pos : pos + 1;
               if (!longest && ns.isHighestPriorityMatch) {
-                return completeForwardSearch(new SearchResult(true, endPos), pos, backoff);
+                return completeForwardMatch(endPos, pos, backoff);
               }
               matched = true;
               matchEnd = endPos;
@@ -2895,7 +3210,7 @@ final class Dfa {
                 (ns.flags & (FLAG_MATCH_BEFORE | FLAG_MATCH_AFTER_DEFERRED)) == FLAG_MATCH_BEFORE;
             int endPos = useBefore ? pos : pos + 1;
             if (!longest && ns.isHighestPriorityMatch) {
-              return completeForwardSearch(new SearchResult(true, endPos), pos, backoff);
+              return completeForwardMatch(endPos, pos, backoff);
             }
             matched = true;
             matchEnd = endPos;
@@ -2943,7 +3258,7 @@ final class Dfa {
         }
         if (nextPos == -1) {
           pos = textLen;
-          return completeForwardSearch(new SearchResult(matched, matchEnd), pos, backoff);
+          return completeForwardResult(matched, matchEnd, pos, backoff);
         }
         backoff =
             AdaptiveBackoff.recordSkip(
@@ -2963,19 +3278,19 @@ final class Dfa {
           }
           s = startStateOrReset(text, pos, anchored, false);
           if (s == null) {
-            return completeForwardSearch(null, pos, backoff);
+            return completeForwardBailout(pos, backoff);
           }
           if (s.isMatch()) {
             if (isRequiredEndMatch(pos, needEndMatch, textLen, trailingTermStart)) {
               matched = true;
               matchEnd = pos;
               if (!longest && canStopAtFirstMatch(s, text, pos, needEndMatch)) {
-                return completeForwardSearch(new SearchResult(true, pos), pos, backoff);
+                return completeForwardMatch(pos, pos, backoff);
               }
             }
           }
           if (s == deadState) {
-            return completeForwardSearch(new SearchResult(matched, matchEnd), pos, backoff);
+            return completeForwardResult(matched, matchEnd, pos, backoff);
           }
         }
       }
@@ -3037,7 +3352,7 @@ final class Dfa {
             || transitionDependsOnPosition(cp, effectiveNextPos, posDepThreshold)) {
           ns = computeNextOrReset(s, cp, text, effectiveNextPos, pos);
           if (ns == null) {
-            return completeForwardSearch(null, pos, backoff); // budget exceeded
+            return completeForwardBailout(pos, backoff); // budget exceeded
           }
         } else {
           ns = s.next[cls];
@@ -3046,7 +3361,7 @@ final class Dfa {
                 transitionOrScanForward(
                     s, cls, cp, text, stringText, pos, nextPos, posDepThreshold, canAccelerate);
             if (step < 0) {
-              return completeForwardSearch(null, pos, backoff); // budget exceeded
+              return completeForwardBailout(pos, backoff); // budget exceeded
             }
             nextPos = (int) (step >>> 32);
             ns = this.statesById[(int) step];
@@ -3069,7 +3384,7 @@ final class Dfa {
               matched = true;
               matchEnd = endPos;
               if (!longest && canStopAtFirstMatch(s, text, endPos, needEndMatch)) {
-                return completeForwardSearch(new SearchResult(true, matchEnd), pos, backoff);
+                return completeForwardMatch(matchEnd, pos, backoff);
               }
             }
           }
@@ -3082,7 +3397,7 @@ final class Dfa {
               matched = true;
               matchEnd = endPos;
               if (!longest && canStopAtFirstMatch(s, text, endPos, needEndMatch)) {
-                return completeForwardSearch(new SearchResult(true, matchEnd), pos, backoff);
+                return completeForwardMatch(matchEnd, pos, backoff);
               }
             }
           }
@@ -3097,7 +3412,7 @@ final class Dfa {
               || (pos < accelerationResumePos && innerProbeState != INNER_PROBE_READY)));
     }
 
-    return completeForwardSearch(new SearchResult(matched, matchEnd), pos, backoff);
+    return completeForwardResult(matched, matchEnd, pos, backoff);
   }
 
   // ---------------------------------------------------------------------------
@@ -3124,12 +3439,37 @@ final class Dfa {
    */
   SearchResult doSearchReverse(
       String text, int endPos, int startLimit, boolean anchored, boolean longest) {
-    return doSearchReverse(new StringInputScanner(text), endPos, startLimit, anchored, longest);
+    return unpackResult(
+        searchReversePacked(
+            new StringInputScanner(text),
+            endPos,
+            startLimit,
+            anchored,
+            longest,
+            Integer.MAX_VALUE));
   }
 
   SearchResult doSearchReverse(
       InputScanner text, int endPos, int startLimit, boolean anchored, boolean longest) {
-    return doSearchReverse(text, endPos, startLimit, anchored, longest, Integer.MAX_VALUE);
+    return unpackResult(
+        searchReversePacked(text, endPos, startLimit, anchored, longest, Integer.MAX_VALUE));
+  }
+
+  SearchResult doSearchReverse(
+      InputScanner text,
+      int endPos,
+      int startLimit,
+      boolean anchored,
+      boolean longest,
+      int maxInputUnits) {
+    return unpackResult(
+        searchReversePacked(text, endPos, startLimit, anchored, longest, maxInputUnits));
+  }
+
+  /** Allocation-free packed reverse DFA search. */
+  long searchReversePacked(
+      InputScanner text, int endPos, int startLimit, boolean anchored, boolean longest) {
+    return searchReversePacked(text, endPos, startLimit, anchored, longest, Integer.MAX_VALUE);
   }
 
   /**
@@ -3144,7 +3484,7 @@ final class Dfa {
           "Loop root: the reverse DFA search loop, compiled on its own. Its compiled layout is"
               + " tuned, so this cap leaves about 3% of headroom. A/B reverse and end-anchored find"
               + " rows, with clean and polluted profiles, before raising this.")
-  SearchResult doSearchReverse(
+  long searchReversePacked(
       InputScanner text,
       int endPos,
       int startLimit,
@@ -3171,7 +3511,7 @@ final class Dfa {
     // Compute empty flags at the reverse start position (= endPos in the original text).
     State s = searchStartState(text, endPos, anchored, true);
     if (s == null) {
-      return completeSearch(null, pos);
+      return completeReverseBailout(pos);
     }
 
     boolean matched = false;
@@ -3181,19 +3521,19 @@ final class Dfa {
     // Check if start state is already a match (e.g., empty pattern).
     if (s.isMatch()) {
       if (canSkipRemainingPrefix(s, text, startLimit, longest)) {
-        return completeSearch(new SearchResult(true, startLimit, ambiguous), pos);
+        return completeReverseMatch(startLimit, ambiguous, pos);
       }
       if (!needEndMatch || endPos == startLimit) {
         matched = true;
         matchStart = endPos;
         if (!longest && !needEndMatch) {
-          return completeSearch(new SearchResult(true, matchStart), pos);
+          return completeReverseMatch(matchStart, false, pos);
         }
       }
     }
 
     if (s == deadState) {
-      return completeSearch(new SearchResult(matched, matchStart), pos);
+      return completeReverseResult(matched, matchStart, false, false, pos);
     }
 
     State[] statesById = this.statesById;
@@ -3219,7 +3559,7 @@ final class Dfa {
           matched = matchStart >= 0;
           ambiguous = cursor.ambiguous();
           if (cursor.prefixProved()) {
-            return completeSearch(new SearchResult(true, matchStart, ambiguous), pos);
+            return completeReverseMatch(matchStart, ambiguous, pos);
           }
           s = statesById[stateId(cursor.stateOffset())];
         } else {
@@ -3255,7 +3595,7 @@ final class Dfa {
         int effectivePrevPos = pos - 1;
         ns = transitionOrReset(s, cls, ch, text, effectivePrevPos, pos);
         if (ns == null) {
-          return completeSearch(null, pos); // budget exceeded
+          return completeReverseBailout(pos); // budget exceeded
         }
         statesById = this.statesById;
       }
@@ -3271,7 +3611,7 @@ final class Dfa {
             matchStart = longest && alreadyMatched ? Math.min(matchStart, pos) : pos;
             ambiguous |= (s.flags & FLAG_MATCH_AFTER_DEFERRED) != 0;
             if (!longest && !needEndMatch) {
-              return completeSearch(new SearchResult(true, matchStart, ambiguous), pos);
+              return completeReverseMatch(matchStart, ambiguous, pos);
             }
           }
         }
@@ -3285,25 +3625,25 @@ final class Dfa {
             matchStart = longest && alreadyMatched ? Math.min(matchStart, prevPos) : prevPos;
             ambiguous |= (s.flags & FLAG_MATCH_AFTER_DEFERRED) != 0;
             if (!longest && !needEndMatch) {
-              return completeSearch(new SearchResult(true, matchStart, ambiguous), pos);
+              return completeReverseMatch(matchStart, ambiguous, pos);
             }
           }
         }
         if (canSkipRemainingPrefix(s, text, startLimit, longest)) {
-          return completeSearch(new SearchResult(true, startLimit, ambiguous), pos - 1);
+          return completeReverseMatch(startLimit, ambiguous, pos - 1);
         }
       }
       pos--;
     }
 
     if (s == deadState) {
-      return completeSearch(new SearchResult(matched, matchStart, ambiguous), pos);
+      return completeReverseResult(matched, matchStart, ambiguous, false, pos);
     }
 
     // General reverse loop
     while (pos >= startLimit) {
       if (pos <= scanLimit && pos > startLimit) {
-        return completeSearch(new SearchResult(matched, matchStart, ambiguous, true), pos);
+        return completeReverseResult(matched, matchStart, ambiguous, true, pos);
       }
       if (WorkCounterConfig.ENABLED) {
         if (maxInputUnits != Integer.MAX_VALUE) {
@@ -3359,14 +3699,14 @@ final class Dfa {
           || (cp < 0 && hasPositionDependentTransitions && text.length() == 0)) {
         ns = computeNextOrReset(s, cp, text, effectivePrevPos, pos);
         if (ns == null) {
-          return completeSearch(null, pos); // budget exceeded
+          return completeReverseBailout(pos); // budget exceeded
         }
       } else {
         ns = s.next[cls];
         if (ns == null) {
           ns = transitionOrReset(s, cls, cp, text, effectivePrevPos, pos);
           if (ns == null) {
-            return completeSearch(null, pos); // budget exceeded
+            return completeReverseBailout(pos); // budget exceeded
           }
         }
       }
@@ -3384,7 +3724,7 @@ final class Dfa {
             matchStart = longest && alreadyMatched ? Math.min(matchStart, pos) : pos;
             ambiguous |= (s.flags & FLAG_MATCH_AFTER_DEFERRED) != 0;
             if (!longest && !needEndMatch) {
-              return completeSearch(new SearchResult(true, matchStart, ambiguous), pos);
+              return completeReverseMatch(matchStart, ambiguous, pos);
             }
           }
         }
@@ -3397,7 +3737,7 @@ final class Dfa {
             matchStart = longest && alreadyMatched ? Math.min(matchStart, prevPos) : prevPos;
             ambiguous |= (s.flags & FLAG_MATCH_AFTER_DEFERRED) != 0;
             if (!longest && !needEndMatch) {
-              return completeSearch(new SearchResult(true, matchStart, ambiguous), pos);
+              return completeReverseMatch(matchStart, ambiguous, pos);
             }
           } else if (pos == startLimit && (s.flags & FLAG_MATCH_BEFORE_SHADOWED) != 0) {
             // The after-consume match starts left of startLimit, but the deferred match still
@@ -3406,14 +3746,14 @@ final class Dfa {
             matched = true;
             matchStart = longest && alreadyMatched ? Math.min(matchStart, pos) : pos;
             if (!longest && !needEndMatch) {
-              return completeSearch(new SearchResult(true, matchStart, ambiguous), pos);
+              return completeReverseMatch(matchStart, ambiguous, pos);
             }
           }
         }
         // A character before the search floor can supply assertion context, but a frontier
         // that consumed it cannot prove a match at the floor.
         if (prevPos >= startLimit && canSkipRemainingPrefix(s, text, startLimit, longest)) {
-          return completeSearch(new SearchResult(true, startLimit, ambiguous), prevPos);
+          return completeReverseMatch(startLimit, ambiguous, prevPos);
         }
       }
 
@@ -3422,7 +3762,7 @@ final class Dfa {
       }
       pos = prevPos;
     }
-    return completeSearch(new SearchResult(matched, matchStart, ambiguous), pos);
+    return completeReverseResult(matched, matchStart, ambiguous, false, pos);
   }
 
   // ---------------------------------------------------------------------------

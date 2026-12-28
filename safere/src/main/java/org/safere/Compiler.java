@@ -38,19 +38,32 @@ final class Compiler extends Walker<Compiler.Frag> {
   private static final int UNANCHORED_LOOP_INST_COUNT = 2;
 
   /**
-   * Shared immutable range tables for ASCII case-folded letter pairs ({@code [upper, upper, lower,
-   * lower]}), indexed by {@code lower - 'a'}. Callers must not mutate these arrays.
+   * Shared immutable range tables and ASCII bitmaps for ASCII case-folded letter pairs ({@code
+   * [upper, upper, lower, lower]}), indexed by {@code lower - 'a'}. Callers must not mutate these
+   * arrays.
    */
-  private static final int[][] ASCII_FOLDED_RANGES = createAsciiFoldedRanges();
+  private static final InternedCharClass[] ASCII_FOLDED_CLASSES = createAsciiFoldedClasses();
 
-  private static int[][] createAsciiFoldedRanges() {
-    int[][] ranges = new int[26][];
-    for (int i = 0; i < ranges.length; i++) {
+  private static InternedCharClass[] createAsciiFoldedClasses() {
+    InternedCharClass[] classes = new InternedCharClass[26];
+    for (int i = 0; i < classes.length; i++) {
       int upper = 'A' + i;
       int lower = 'a' + i;
-      ranges[i] = new int[] {upper, upper, lower, lower};
+      long bitmap1 = (1L << (upper - 64)) | (1L << (lower - 64));
+      classes[i] = new InternedCharClass(new int[] {upper, upper, lower, lower}, 0L, bitmap1);
     }
-    return ranges;
+    return classes;
+  }
+
+  /**
+   * Interned immutable CHAR_CLASS range table paired with its precomputed 128-bit ASCII bitmap.
+   * Array value semantics are not used; ownership is shared read-only across compiled instructions.
+   */
+  @SuppressWarnings("ArrayRecordComponent")
+  private record InternedCharClass(int[] ranges, long bitmap0, long bitmap1) {
+    static InternedCharClass of(int[] ranges) {
+      return new InternedCharClass(ranges, Inst.asciiBitmap0(ranges), Inst.asciiBitmap1(ranges));
+    }
   }
 
   private final Prog prog;
@@ -68,13 +81,14 @@ final class Compiler extends Walker<Compiler.Frag> {
   private final int maxInst;
   private int nextLoopReg;
 
-  // Per-compilation deduplication of immutable CHAR_CLASS range arrays. Programs with zero or one
-  // distinct range table (including repeated AST nodes or a single equal duplicate) skip allocating
-  // either map.
+  // Per-compilation deduplication of immutable CHAR_CLASS range arrays and their ASCII bitmaps.
+  // Programs with zero or one distinct range table (including repeated AST nodes or a single equal
+  // duplicate) skip allocating either map.
   private CharClass firstCharClass;
+  private InternedCharClass firstInternedCharClass;
   private CharClass duplicateFirstCharClass;
-  private HashMap<RangesKey, int[]> charClassRanges;
-  private IdentityHashMap<CharClass, int[]> charClassRangesByIdentity;
+  private HashMap<RangesKey, InternedCharClass> charClassRanges;
+  private IdentityHashMap<CharClass, InternedCharClass> charClassRangesByIdentity;
 
   private Compiler(int maxInst) {
     this.prog = new Prog();
@@ -945,7 +959,8 @@ final class Compiler extends Walker<Compiler.Frag> {
     if (id < 0) {
       return Frag.NO_MATCH;
     }
-    prog.mutableInst(id).initCharClass(0, ASCII_FOLDED_RANGES[Ascii.toLowerCase(rune) - 'a']);
+    InternedCharClass folded = ASCII_FOLDED_CLASSES[Ascii.toLowerCase(rune) - 'a'];
+    prog.mutableInst(id).initCharClass(0, folded.ranges(), folded.bitmap0(), folded.bitmap1());
     return new Frag(id, PatchList.mk(id << 1), false);
   }
 
@@ -1139,58 +1154,68 @@ final class Compiler extends Walker<Compiler.Frag> {
     if (id < 0) {
       return Frag.NO_MATCH;
     }
-    prog.mutableInst(id).initCharClass(0, internCharClassRanges(cc));
+    InternedCharClass interned = internCharClass(cc);
+    prog.mutableInst(id)
+        .initCharClass(0, interned.ranges(), interned.bitmap0(), interned.bitmap1());
     return new Frag(id, PatchList.mk(id << 1), false);
   }
 
-  private static int[] canonicalAsciiFoldedRanges(int[] ranges) {
+  private static InternedCharClass canonicalAsciiFoldedClass(int[] ranges) {
     if (ranges.length == 4
         && ranges[0] >= 'A'
         && ranges[0] <= 'Z'
         && ranges[1] == ranges[0]
         && ranges[2] == ranges[0] + ('a' - 'A')
         && ranges[3] == ranges[2]) {
-      return ASCII_FOLDED_RANGES[ranges[0] - 'A'];
+      return ASCII_FOLDED_CLASSES[ranges[0] - 'A'];
     }
     return null;
   }
 
-  private int[] internCharClassRanges(CharClass cc) {
+  private InternedCharClass internCharClass(CharClass cc) {
     if (cc == firstCharClass) {
-      return firstCharClass.flatRanges();
+      return firstInternedCharClass;
     }
     int[] ranges = cc.flatRanges();
-    int[] asciiFolded = canonicalAsciiFoldedRanges(ranges);
+    InternedCharClass asciiFolded = canonicalAsciiFoldedClass(ranges);
     if (asciiFolded != null) {
       return asciiFolded;
     }
     if (firstCharClass == null) {
       firstCharClass = cc;
-      return ranges;
+      firstInternedCharClass = InternedCharClass.of(ranges);
+      return firstInternedCharClass;
     }
     if (charClassRanges == null) {
-      int[] firstRanges = firstCharClass.flatRanges();
       if (cc == duplicateFirstCharClass) {
-        return firstRanges;
+        return firstInternedCharClass;
       }
-      if (duplicateFirstCharClass == null && Arrays.equals(ranges, firstRanges)) {
+      if (duplicateFirstCharClass == null
+          && Arrays.equals(ranges, firstInternedCharClass.ranges())) {
         duplicateFirstCharClass = cc;
-        return firstRanges;
+        return firstInternedCharClass;
       }
       charClassRanges = HashMap.newHashMap(4);
       charClassRangesByIdentity = new IdentityHashMap<>(4);
-      charClassRanges.put(new RangesKey(firstRanges), firstRanges);
-      charClassRangesByIdentity.put(firstCharClass, firstRanges);
+      charClassRanges.put(new RangesKey(firstInternedCharClass.ranges()), firstInternedCharClass);
+      charClassRangesByIdentity.put(firstCharClass, firstInternedCharClass);
       if (duplicateFirstCharClass != null) {
-        charClassRangesByIdentity.put(duplicateFirstCharClass, firstRanges);
+        charClassRangesByIdentity.put(duplicateFirstCharClass, firstInternedCharClass);
       }
     }
-    int[] byIdentity = charClassRangesByIdentity.get(cc);
+    InternedCharClass byIdentity = charClassRangesByIdentity.get(cc);
     if (byIdentity != null) {
       return byIdentity;
     }
-    int[] existing = charClassRanges.putIfAbsent(new RangesKey(ranges), ranges);
-    int[] canonical = existing != null ? existing : ranges;
+    RangesKey key = new RangesKey(ranges);
+    InternedCharClass existing = charClassRanges.get(key);
+    InternedCharClass canonical;
+    if (existing != null) {
+      canonical = existing;
+    } else {
+      canonical = InternedCharClass.of(ranges);
+      charClassRanges.put(key, canonical);
+    }
     charClassRangesByIdentity.put(cc, canonical);
     return canonical;
   }

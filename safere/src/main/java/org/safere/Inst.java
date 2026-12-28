@@ -229,28 +229,81 @@ final class Inst {
    * @param ranges flat array of [lo0, hi0, lo1, hi1, ...] range pairs (inclusive)
    */
   public void initCharClass(int out, int[] ranges) {
-    this.op = InstOp.CHAR_CLASS;
-    this.opCode = InstOp.OP_CHAR_CLASS;
-    this.out = out;
-    this.ranges = ranges;
-    // Precompute ASCII bitmap for O(1) lookup of code points 0-127.
     long b0 = 0;
     long b1 = 0;
     for (int i = 0; i < ranges.length; i += 2) {
       int lo = ranges[i];
+      if (lo > 127) {
+        break;
+      }
       int hi = ranges[i + 1];
+      if (hi < 0) {
+        continue;
+      }
       int start = Math.max(lo, 0);
       int end = Math.min(hi, 127);
-      for (int cp = start; cp <= end; cp++) {
-        if (cp < 64) {
-          b0 |= 1L << cp;
-        } else {
-          b1 |= 1L << (cp - 64);
-        }
+      if (start < 64) {
+        int end0 = Math.min(end, 63);
+        b0 |= (~0L >>> (63 - (end0 - start))) << start;
+      }
+      if (end >= 64) {
+        int start1 = Math.max(start, 64) - 64;
+        int end1 = end - 64;
+        b1 |= (~0L >>> (63 - (end1 - start1))) << start1;
       }
     }
-    this.bitmap0 = b0;
-    this.bitmap1 = b1;
+    initCharClass(out, ranges, b0, b1);
+  }
+
+  /**
+   * Initializes as a CHAR_CLASS instruction using precomputed ASCII bitmaps for {@code ranges}.
+   *
+   * <p>The instruction stores {@code ranges} directly without copying, so callers must not modify
+   * it afterward; it may be shared across instructions and programs.
+   */
+  void initCharClass(int out, int[] ranges, long bitmap0, long bitmap1) {
+    this.op = InstOp.CHAR_CLASS;
+    this.opCode = InstOp.OP_CHAR_CLASS;
+    this.out = out;
+    this.ranges = ranges;
+    this.bitmap0 = bitmap0;
+    this.bitmap1 = bitmap1;
+  }
+
+  /** Computes the ASCII bitmap for code points 0–63 from sorted inclusive {@code ranges}. */
+  static long asciiBitmap0(int[] ranges) {
+    long b0 = 0;
+    for (int i = 0; i < ranges.length; i += 2) {
+      int lo = ranges[i];
+      if (lo >= 64) {
+        break;
+      }
+      int start = Math.max(lo, 0);
+      int end = Math.min(ranges[i + 1], 63);
+      if (start <= end) {
+        b0 |= (~0L >>> (63 - (end - start))) << start;
+      }
+    }
+    return b0;
+  }
+
+  /** Computes the ASCII bitmap for code points 64–127 from sorted inclusive {@code ranges}. */
+  static long asciiBitmap1(int[] ranges) {
+    long b1 = 0;
+    for (int i = 0; i < ranges.length; i += 2) {
+      int lo = ranges[i];
+      if (lo > 127) {
+        break;
+      }
+      int hi = ranges[i + 1];
+      if (hi < 64) {
+        continue;
+      }
+      int start1 = Math.max(lo, 64) - 64;
+      int end1 = Math.min(hi, 127) - 64;
+      b1 |= (~0L >>> (63 - (end1 - start1))) << start1;
+    }
+    return b1;
   }
 
   /** Initializes as a GRAPHEME_CLUSTER instruction. */

@@ -1169,4 +1169,67 @@ class MultiAnchorCompilerTest {
         MultiAnchorCompiler.extractCharClassPrefix(Parser.parse("q+r", ParseFlags.LIKE_PERL));
     assertThat(literal.ranges()).containsExactly('q', 'q');
   }
+
+  @Test
+  void boundedAndNullableRepeatWidthsMatchStandaloneWalkerAndAvoidRedundantVisits() {
+    List<String> patterns =
+        List.of(
+            "[\\s\\S]{0,100}Total",
+            "(?:[A-Z][a-z]+\\s*){5,60}",
+            "\\d{1,12}foo",
+            "\\d{0,25}foo",
+            "(?:a|bb){0,5}foo",
+            "(?:a|bb){2,20}foo",
+            "a{3}b",
+            "\\p{L}{2,30}bar",
+            "(?:a?){2,5}foo",
+            "(?:\\b|a){1,8}foo",
+            "([ab]?){0,10}needle",
+            "^\\d{4}-\\d{2}-\\d{2}$",
+            ".*\\d{2,5}$",
+            "(?:foo|bar){2,15}baz");
+    for (String regex : patterns) {
+      Regexp parsed = Parser.parse(regex, Pattern.toParseFlags(0));
+      Regexp simplified = Simplifier.simplify(parsed);
+      assertThat(MultiAnchorCompiler.analyze(simplified).width())
+          .as(regex)
+          .usingRecursiveComparison()
+          .isEqualTo(MultiAnchorCompiler.computeAsciiWidthRange(simplified));
+      // Also verify compiled pattern matches JDK behavior on representative inputs.
+      Pattern safe = Pattern.compile(regex);
+      java.util.regex.Pattern jdk = java.util.regex.Pattern.compile(regex);
+      for (String input :
+          List.of(
+              "",
+              "Total",
+              "xxxTotal",
+              "Hello World Foo Bar Baz ",
+              "12345foo",
+              "aaab",
+              "abbbfoo",
+              "2026-12-28",
+              "prefix99",
+              "foobarfoobarbaz")) {
+        Matcher sm = safe.matcher(input);
+        java.util.regex.Matcher jm = jdk.matcher(input);
+        assertThat(sm.find()).as("%s on %s", regex, input).isEqualTo(jm.find());
+        if (sm.hasMatch()) {
+          assertThat(sm.start()).as("%s start on %s", regex, input).isEqualTo(jm.start());
+          assertThat(sm.end()).as("%s end on %s", regex, input).isEqualTo(jm.end());
+        }
+      }
+    }
+  }
+
+  @Test
+  @Tag("work-counter")
+  void boundedRepeatAnalysisWorkIsIndependentOfRepeatCount() {
+    Regexp small =
+        Simplifier.simplify(Parser.parse("(?:[A-Z][a-z]+\\s*){5,10}", Pattern.toParseFlags(0)));
+    Regexp large =
+        Simplifier.simplify(Parser.parse("(?:[A-Z][a-z]+\\s*){5,60}", Pattern.toParseFlags(0)));
+    long smallWork = WorkCounter.countForTesting(() -> MultiAnchorCompiler.compile(small, 0));
+    long largeWork = WorkCounter.countForTesting(() -> MultiAnchorCompiler.compile(large, 0));
+    assertThat(largeWork).isEqualTo(smallWork);
+  }
 }

@@ -2194,4 +2194,183 @@ class DfaTest {
       }
     }
   }
+
+  @Test
+  void packedSearchResultsPreserveEdgeCasesAcrossForwardAndReverseModes() {
+    // Empty match at index 0, non-match, and non-zero match via searchPacked / searchExistsPacked.
+    Prog emptyProg = Compiler.compileForDfa(Parser.parse("a*", FLAGS)).flattenedCopy();
+    Dfa emptyDfa = new Dfa(emptyProg, 100, Dfa.buildSetup(emptyProg), false);
+    long emptyAtZero = emptyDfa.searchPacked(new StringInputScanner("bbb"), 0, false, false);
+    assertThat(Dfa.isBailed(emptyAtZero)).isFalse();
+    assertThat(Dfa.isMatched(emptyAtZero)).isTrue();
+    assertThat(Dfa.resultPos(emptyAtZero)).isZero();
+    assertThat(Dfa.unpackResult(emptyAtZero)).isEqualTo(new Dfa.SearchResult(true, 0));
+
+    Prog litProg = Compiler.compileForDfa(Parser.parse("xyz", FLAGS)).flattenedCopy();
+    Dfa litDfa = new Dfa(litProg, 100, Dfa.buildSetup(litProg), false);
+    long noMatch = litDfa.searchPacked(new StringInputScanner("abc"), 0, false, false);
+    assertThat(Dfa.isBailed(noMatch)).isFalse();
+    assertThat(Dfa.isMatched(noMatch)).isFalse();
+    assertThat(Dfa.resultPos(noMatch)).isEqualTo(-1);
+    assertThat(Dfa.unpackResult(noMatch)).isEqualTo(new Dfa.SearchResult(false, -1));
+
+    // Forward bailout (zero state budget) must set the bailout bit and unpack to null.
+    Dfa zeroBudgetDfa = new Dfa(litProg, 0, Dfa.buildSetup(litProg), false);
+    long bailed = zeroBudgetDfa.searchPacked(new StringInputScanner("xyz"), 0, false, false);
+    assertThat(Dfa.isBailed(bailed)).isTrue();
+    assertThat(Dfa.unpackResult(bailed)).isNull();
+
+    Dfa zeroBudgetExists =
+        new Dfa(litProg, 0, Dfa.buildSetup(litProg), false, null, null, null, true);
+    long bailedExists =
+        zeroBudgetExists.searchExistsPacked(
+            new StringInputScanner("xyz"), 0, false, false, AdaptiveBackoff.NEUTRAL);
+    assertThat(Dfa.isBailed(bailedExists)).isTrue();
+    assertThat(Dfa.unpackResult(bailedExists)).isNull();
+
+    // Reverse search: empty match at 0, scanLimitReached, and bailout.
+    Prog revProg =
+        Compiler.compileForDfa(Parser.parse("[a-z]*END\\z", FLAGS), true).flattenedCopy();
+    Dfa revDfa = new Dfa(revProg, 100, Dfa.buildSetup(revProg), true);
+    String input = "a".repeat(32) + "END";
+    StringInputScanner scanner = new StringInputScanner(input);
+    long fullRev = revDfa.searchReversePacked(scanner, input.length(), 0, true, true);
+    assertThat(Dfa.isBailed(fullRev)).isFalse();
+    assertThat(Dfa.isMatched(fullRev)).isTrue();
+    assertThat(Dfa.resultPos(fullRev)).isZero();
+    assertThat(Dfa.isScanLimitReached(fullRev)).isFalse();
+
+    long limitedRev = revDfa.searchReversePacked(scanner, input.length(), 0, true, true, 5);
+    assertThat(Dfa.isBailed(limitedRev)).isFalse();
+    assertThat(Dfa.isScanLimitReached(limitedRev)).isTrue();
+
+    Dfa zeroBudgetRev = new Dfa(revProg, 0, Dfa.buildSetup(revProg), true);
+    long bailedRev = zeroBudgetRev.searchReversePacked(scanner, input.length(), 0, true, true);
+    assertThat(Dfa.isBailed(bailedRev)).isTrue();
+    assertThat(Dfa.unpackResult(bailedRev)).isNull();
+  }
+
+  @Test
+  void buildBoundariesDeduplicatesCharClassesAndMatchesReferenceCollector() {
+    List<String> patterns =
+        List.of(
+            "[\\s\\S]{0,100}Total",
+            "(?:[A-Z][a-z]+\\s*){5,60}",
+            "\\p{L}{2,30}",
+            "(?iu)[\\p{L}\\d]{3,20}",
+            "(?m)^(?:[A-Z][a-z]+\\s*){5,40}$",
+            "\\b\\w{1,40}\\b",
+            "[\\u007e-\\u0081]{3,10}",
+            "[\\x00-\\x7f]{2,10}",
+            "(?i)a{2,20}",
+            "[\\u0000-\\U0010FFFF]".replace("\\U0010FFFF", "\\x{10FFFF}"));
+    for (String regex : patterns) {
+      Pattern pattern = Pattern.compile(regex);
+      Prog prog = pattern.flatDfaProg();
+      assertThat(prog).as(regex).isNotNull();
+      int[] actual = Dfa.buildBoundaries(prog);
+      int[] expected = referenceBuildBoundaries(prog);
+      assertThat(actual).as(regex).containsExactly(expected);
+    }
+
+    // Repeated multi-range Unicode class must be stored once in Prog's deduplicated class table.
+    Pattern unicodeRepeat = Pattern.compile("\\p{L}{2,30}");
+    assertThat(unicodeRepeat.prog().distinctCharClassCount()).isEqualTo(1);
+    assertThat(unicodeRepeat.flatDfaProg().distinctCharClassCount()).isEqualTo(1);
+
+    // Precomputed boundaries passed to StartRegisterSearch must match standalone creation.
+    Pattern registerPattern = Pattern.compile("(?:[A-Z][a-z]+\\s*){2,10}End");
+    Prog flat = registerPattern.flatDfaProg();
+    Dfa.Setup setup = registerPattern.forwardDfaSetup();
+    StartRegisterSearch direct = StartRegisterSearch.create(flat, null, null, false);
+    StartRegisterSearch shared =
+        StartRegisterSearch.create(flat, null, null, false, setup.boundaries());
+    assertThat(direct).isNotNull();
+    assertThat(shared).isNotNull();
+    String text = "prefix Hello World End suffix";
+    StringInputScanner scanner = new StringInputScanner(text);
+    assertThat(shared.searchForTesting(scanner, 0)).isEqualTo(direct.searchForTesting(scanner, 0));
+  }
+
+  private static int[] referenceBuildBoundaries(Prog prog) {
+    IntArrayList bounds = new IntArrayList();
+    bounds.add(0);
+    bounds.add(Utils.MAX_RUNE + 1);
+    boolean hasWordBoundary = false;
+    boolean hasLineBoundary = false;
+    for (int i = 0; i < prog.size(); i++) {
+      switch (prog.opCode(i)) {
+        case InstOp.OP_CHAR_RANGE -> {
+          int lo = prog.charRangeLo(i);
+          int hi = prog.charRangeHi(i);
+          bounds.add(lo);
+          if (hi < Utils.MAX_RUNE) {
+            bounds.add(hi + 1);
+          }
+          if (prog.foldCase(i)) {
+            for (int cp = lo; cp <= hi; cp++) {
+              int folded = Inst.simpleFold(cp);
+              while (folded != cp) {
+                bounds.add(folded);
+                if (folded < Utils.MAX_RUNE) {
+                  bounds.add(folded + 1);
+                }
+                folded = Inst.simpleFold(folded);
+              }
+            }
+          }
+        }
+        case InstOp.OP_CHAR_CLASS -> {
+          int[] ranges = prog.charClassRanges(i);
+          for (int j = 0; j < ranges.length; j += 2) {
+            bounds.add(ranges[j]);
+            if (ranges[j + 1] < Utils.MAX_RUNE) {
+              bounds.add(ranges[j + 1] + 1);
+            }
+          }
+        }
+        case InstOp.OP_EMPTY_WIDTH -> {
+          int arg = prog.arg(i);
+          if ((arg
+                  & (EmptyOp.WORD_BOUNDARY
+                      | EmptyOp.NON_WORD_BOUNDARY
+                      | EmptyOp.UNICODE_WORD_BOUNDARY
+                      | EmptyOp.UNICODE_NON_WORD_BOUNDARY))
+              != 0) {
+            hasWordBoundary = true;
+          }
+          if ((arg
+                  & (EmptyOp.BEGIN_LINE
+                      | EmptyOp.END_LINE
+                      | EmptyOp.UNIX_BEGIN_LINE
+                      | EmptyOp.UNIX_END_LINE))
+              != 0) {
+            hasLineBoundary = true;
+          }
+        }
+        default -> {}
+      }
+    }
+    if (hasLineBoundary) {
+      bounds.add(0x0A);
+      bounds.add(0x0B);
+      bounds.add(0x0D);
+      bounds.add(0x0E);
+      bounds.add(0x0085);
+      bounds.add(0x0086);
+      bounds.add(0x2028);
+      bounds.add(0x202A);
+    }
+    if (hasWordBoundary) {
+      bounds.add(0x30);
+      bounds.add(0x3A);
+      bounds.add(0x41);
+      bounds.add(0x5B);
+      bounds.add(0x5F);
+      bounds.add(0x60);
+      bounds.add(0x61);
+      bounds.add(0x7B);
+    }
+    return bounds.toSortedUniqueArray();
+  }
 }

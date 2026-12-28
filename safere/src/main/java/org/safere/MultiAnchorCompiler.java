@@ -9,6 +9,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -685,10 +686,94 @@ final class MultiAnchorCompiler {
     // These results align with unwrapCaptures(root).subs; fixed-offset extraction indexes them
     // only when that unwrapped root is a CONCAT.
     private List<NodeAnalysis> rootChildren = List.of();
+    // Lazily allocated memoization for shared DAG subtrees (such as repeat copies created by
+    // Simplifier). Small trees skip allocating the map.
+    private IdentityHashMap<Regexp, NodeAnalysis> memo;
+    private int visitedNodes;
 
     MultiAnchorWalker(Regexp root, int flags) {
       this.flags = flags;
       fullAnalysisRoot = unwrapCaptures(root);
+    }
+
+    @Override
+    protected NodeAnalysis preVisit(Regexp node, NodeAnalysis parentArg, boolean[] stop) {
+      if (node != fullAnalysisRoot) {
+        if (memo != null) {
+          NodeAnalysis cached = memo.get(node);
+          if (cached != null) {
+            stop[0] = true;
+            return cached;
+          }
+        }
+        // Collapse right-nested QUEST(CONCAT(atom, QUEST(CONCAT(atom, ...)))) chains created by
+        // Simplifier.simplifyRepeat for bounded repeats x{min,max}. Non-root QUEST nodes expose
+        // only width, so analyzing atom's width once and folding the chain avoids O(m * |atom|)
+        // traversal and CharClassScanInfo allocations while producing the exact same result.
+        if (node.op == RegexpOp.QUEST && node.subs != null && node.subs.size() == 1) {
+          NodeAnalysis collapsed = tryCollapseQuestChain(node.subs.getFirst());
+          if (collapsed != null) {
+            if (WorkCounterConfig.ENABLED) {
+              WorkCounter.record();
+            }
+            if (memo != null) {
+              memo.put(node, collapsed);
+            }
+            stop[0] = true;
+            return collapsed;
+          }
+        }
+      }
+      return parentArg;
+    }
+
+    private NodeAnalysis tryCollapseQuestChain(Regexp child) {
+      if (child.op != RegexpOp.CONCAT || child.subs == null || child.subs.size() != 2) {
+        return null;
+      }
+      Regexp atom = child.subs.get(0);
+      Regexp cur = child.subs.get(1);
+      int count = 1;
+      while (cur.op == RegexpOp.QUEST && cur.subs != null && cur.subs.size() == 1) {
+        Regexp qSub = cur.subs.getFirst();
+        if (qSub == atom) {
+          count++;
+          cur = null;
+          break;
+        }
+        if (qSub.op == RegexpOp.CONCAT
+            && qSub.subs != null
+            && qSub.subs.size() == 2
+            && qSub.subs.get(0) == atom) {
+          count++;
+          cur = qSub.subs.get(1);
+        } else {
+          break;
+        }
+      }
+      if (cur != null) {
+        return null;
+      }
+      AsciiWidthRange atomWidth;
+      NodeAnalysis cachedAtom = memo != null ? memo.get(atom) : null;
+      if (cachedAtom != null) {
+        atomWidth = cachedAtom.width();
+      } else {
+        atomWidth = computeAsciiWidthRange(atom);
+      }
+      if (!atomWidth.isValid()) {
+        return NodeAnalysis.UNKNOWN;
+      }
+      AsciiWidthRange acc = AsciiWidthRangeWalker.optionalWidth(atomWidth);
+      for (int i = 1; i < count && acc.isValid(); i++) {
+        if (acc.discreteWidths == null) {
+          int maxWidth = multiplyWidth(atomWidth.maxWidth, count);
+          acc = maxWidth < 0 ? AsciiWidthRange.INVALID : new AsciiWidthRange(0, maxWidth, null);
+          break;
+        }
+        acc = AsciiWidthRangeWalker.optionalWidth(concatenateWidths(atomWidth, acc));
+      }
+      return new NodeAnalysis(acc, StartFacets.EMPTY, RejectFacets.EMPTY, null);
     }
 
     @Override
@@ -744,12 +829,22 @@ final class MultiAnchorCompiler {
           analysis = withRootCharClassPrefix(node, analysis);
         }
       }
-      return new NodeAnalysis(
-          analysis.width(),
-          analysis.start(),
-          analysis.reject(),
-          analysis.atomicRequiredClass(),
-          classAnchor(node, analysis, childArgs));
+      NodeAnalysis result =
+          new NodeAnalysis(
+              analysis.width(),
+              analysis.start(),
+              analysis.reject(),
+              analysis.atomicRequiredClass(),
+              classAnchor(node, analysis, childArgs));
+      if (node != fullAnalysisRoot) {
+        if (memo != null) {
+          memo.put(node, result);
+        } else if (++visitedNodes >= 64) {
+          memo = new IdentityHashMap<>(64);
+          memo.put(node, result);
+        }
+      }
+      return result;
     }
 
     /**
@@ -1207,7 +1302,7 @@ final class MultiAnchorCompiler {
   static Regexp factorAlternations(Regexp re) {
     // These are whole-tree properties. Factoring introduces only literals and structural nodes,
     // so descendants and newly factored nodes cannot acquire captures or assertions.
-    if (re == null || hasFactoringBarrier(re)) {
+    if (re == null || !needsFactoring(re)) {
       return re;
     }
     return factorAlternations(re, 0);
@@ -1234,8 +1329,9 @@ final class MultiAnchorCompiler {
           }
           changed = true;
         } else if (re.op == RegexpOp.CONCAT) {
+          int beforeSize = newSubs.size();
           appendAndCoalesce(newSubs, factored);
-          if (factored != sub || newSubs.size() != re.subs.size()) {
+          if (factored != sub || newSubs.size() == beforeSize) {
             changed = true;
           }
         } else {
@@ -1381,16 +1477,32 @@ final class MultiAnchorCompiler {
     return null;
   }
 
-  private static boolean hasFactoringBarrier(Regexp re) {
+  /**
+   * Returns true if {@code re} has no factoring barrier (captures or assertions) and contains at
+   * least one alternation or adjacent coalescable literals that {@link #factorAlternations(Regexp,
+   * int)} could rewrite.
+   */
+  private static boolean needsFactoring(Regexp re) {
     if (re == null) {
       return false;
     }
+    boolean canRewrite = false;
     Deque<Regexp> pending = new ArrayDeque<>();
+    IdentityHashMap<Regexp, Boolean> visited = null;
+    int popped = 0;
     pending.addLast(re);
     while (!pending.isEmpty()) {
       Regexp current = pending.removeLast();
+      if (visited != null) {
+        if (visited.put(current, Boolean.TRUE) != null) {
+          continue;
+        }
+      } else if (++popped >= 32) {
+        visited = new IdentityHashMap<>(32);
+        visited.put(current, Boolean.TRUE);
+      }
       if (current.op == RegexpOp.CAPTURE || current.cap != 0) {
-        return true;
+        return false;
       }
       switch (current.op) {
         case BEGIN_LINE,
@@ -1400,20 +1512,59 @@ final class MultiAnchorCompiler {
             END_TEXT,
             WORD_BOUNDARY,
             NO_WORD_BOUNDARY -> {
-          return true;
+          return false;
+        }
+        case ALTERNATE -> {
+          if (current.subs != null && current.subs.size() >= 2) {
+            canRewrite = true;
+          }
+          if (current.subs != null) {
+            Regexp prev = null;
+            for (Regexp sub : current.subs) {
+              if (sub != null && sub != prev) {
+                pending.addLast(sub);
+                prev = sub;
+              }
+            }
+          }
+        }
+        case CONCAT -> {
+          if (current.subs != null) {
+            Regexp prev = null;
+            boolean prevLiteral = false;
+            for (Regexp sub : current.subs) {
+              if (sub == null) {
+                prevLiteral = false;
+                continue;
+              }
+              boolean isLiteral =
+                  sub.op == RegexpOp.LITERAL
+                      || (sub.op == RegexpOp.LITERAL_STRING && sub.runes != null);
+              if (prevLiteral && isLiteral) {
+                canRewrite = true;
+              }
+              prevLiteral = isLiteral;
+              if (sub != prev) {
+                pending.addLast(sub);
+                prev = sub;
+              }
+            }
+          }
         }
         default -> {
           if (current.subs != null) {
+            Regexp prev = null;
             for (Regexp sub : current.subs) {
-              if (sub != null) {
+              if (sub != null && sub != prev) {
                 pending.addLast(sub);
+                prev = sub;
               }
             }
           }
         }
       }
     }
-    return false;
+    return canRewrite;
   }
 
   private static int[] extractLeadingRunes(Regexp sub) {
@@ -2832,11 +2983,21 @@ final class MultiAnchorCompiler {
     }
 
     Deque<Regexp> pending = new ArrayDeque<>();
+    IdentityHashMap<Regexp, Boolean> visited = null;
+    int popped = 0;
     pending.addLast(re);
     while (!pending.isEmpty()) {
       Regexp node = unwrapCaptures(pending.removeLast());
       if (node == null) {
         continue;
+      }
+      if (visited != null) {
+        if (visited.put(node, Boolean.TRUE) != null) {
+          continue;
+        }
+      } else if (++popped >= 32) {
+        visited = new IdentityHashMap<>(32);
+        visited.put(node, Boolean.TRUE);
       }
       if ((node.op == RegexpOp.LITERAL_STRING || node.op == RegexpOp.LITERAL)
           && (node.flags & ParseFlags.FOLD_CASE) == 0
@@ -2845,8 +3006,12 @@ final class MultiAnchorCompiler {
         literals.add(new String(node.runes, 0, node.runes.length));
       }
       if (node.subs != null) {
+        Regexp prev = null;
         for (Regexp child : node.subs) {
-          pending.addLast(child);
+          if (child != null && child != prev) {
+            pending.addLast(child);
+            prev = child;
+          }
         }
       }
     }

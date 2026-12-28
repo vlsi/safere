@@ -263,12 +263,16 @@ final class StartRegisterSearch {
   private int nativeScanUnits;
   private int searchEvents;
 
+  /** Shared non-ASCII boundary table for programs with no boundaries above ASCII. */
+  private static final int[] SINGLE_NON_ASCII_BOUND = {128};
+
   @ColdPath("Setup.")
   private StartRegisterSearch(
       Prog prog,
       StringStartAccelerator stringAccelerator,
       Utf8StartAccelerator utf8Accelerator,
-      boolean hasInnerLiteral) {
+      boolean hasInnerLiteral,
+      int[] boundaries) {
     this.prog = prog;
     // Once starts fail, let the forward DFA probe the suffix on its usual failure budget.
     this.handoffDistance =
@@ -287,16 +291,28 @@ final class StartRegisterSearch {
     this.hasWordBoundary = prog.hasWordBoundary();
     this.visited = new int[prog.size()];
     this.rankByLabel = new int[prog.size() + 1];
-    IntArrayList bounds = new IntArrayList();
-    bounds.add(128);
-    for (int b : Dfa.buildBoundaries(prog)) {
+    int[] allBounds = boundaries != null ? boundaries : Dfa.buildBoundaries(prog);
+    int nonAsciiCount = 0;
+    for (int b : allBounds) {
       if (b > 128 && b <= Utils.MAX_RUNE) {
-        bounds.add(b);
+        nonAsciiCount++;
       }
     }
-    int columns = bounds.size() * (hasWordBoundary ? 2 : 1);
+    int columns = (1 + nonAsciiCount) * (hasWordBoundary ? 2 : 1);
     if (columns <= MAX_NON_ASCII_COLUMNS) {
-      this.nonAsciiBounds = bounds.toArray();
+      if (nonAsciiCount == 0) {
+        this.nonAsciiBounds = SINGLE_NON_ASCII_BOUND;
+      } else {
+        int[] na = new int[1 + nonAsciiCount];
+        na[0] = 128;
+        int idx = 1;
+        for (int b : allBounds) {
+          if (b > 128 && b <= Utils.MAX_RUNE) {
+            na[idx++] = b;
+          }
+        }
+        this.nonAsciiBounds = na;
+      }
       this.eotColumn = 128 + columns;
     } else {
       this.nonAsciiBounds = null;
@@ -318,7 +334,7 @@ final class StartRegisterSearch {
    */
   static StartRegisterSearch create(
       Prog prog, StringStartAccelerator stringAccelerator, Utf8StartAccelerator utf8Accelerator) {
-    return create(prog, stringAccelerator, utf8Accelerator, false);
+    return create(prog, stringAccelerator, utf8Accelerator, false, null);
   }
 
   static StartRegisterSearch create(
@@ -326,6 +342,15 @@ final class StartRegisterSearch {
       StringStartAccelerator stringAccelerator,
       Utf8StartAccelerator utf8Accelerator,
       boolean hasInnerLiteral) {
+    return create(prog, stringAccelerator, utf8Accelerator, hasInnerLiteral, null);
+  }
+
+  static StartRegisterSearch create(
+      Prog prog,
+      StringStartAccelerator stringAccelerator,
+      Utf8StartAccelerator utf8Accelerator,
+      boolean hasInnerLiteral,
+      int[] boundaries) {
     if (prog.anchorStart()
         || prog.anchorEnd()
         || prog.hasTextAnchor()
@@ -354,7 +379,8 @@ final class StartRegisterSearch {
         return null;
       }
     }
-    return new StartRegisterSearch(prog, stringAccelerator, utf8Accelerator, hasInnerLiteral);
+    return new StartRegisterSearch(
+        prog, stringAccelerator, utf8Accelerator, hasInnerLiteral, boundaries);
   }
 
   /**
