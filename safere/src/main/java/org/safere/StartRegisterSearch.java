@@ -140,6 +140,22 @@ final class StartRegisterSearch {
   static final int RESET_DECAY = 1 << 16;
   static final int RESET_PAUSE = 1 << 16;
 
+  /**
+   * Consecutive short self-loop skips before demoting a state's accelerator back to plain steps.
+   * High enough that bursty short fields (e.g. CSV/JSON tokens) keep acceleration armed, while
+   * sustained uniformly short spans still demote; fits in signed {@code byte}.
+   */
+  private static final int ACCEL_SHORT_SKIP_LIMIT = 127;
+
+  /** Shortest self-loop skip considered profitable before counting toward demotion. */
+  private static final int ACCEL_MIN_PROFITABLE_SKIP = 16;
+
+  /** Initial input-position backoff window before re-arming demoted self-loop accelerators. */
+  private static final int ACCEL_INITIAL_BACKOFF = 256;
+
+  /** Maximum input-position backoff window before re-arming demoted self-loop accelerators. */
+  private static final int ACCEL_MAX_BACKOFF = 4096;
+
   /** Non-ASCII columns above which non-ASCII input makes the search fall back. */
   private static final int MAX_NON_ASCII_COLUMNS = 4096;
 
@@ -217,6 +233,8 @@ final class StartRegisterSearch {
    */
   private final int row;
 
+  private final long rowMultiplier;
+
   private final int eotColumn;
 
   private final long cacheRowBytes;
@@ -231,6 +249,12 @@ final class StartRegisterSearch {
   private StateAccelerator[] accelOf = new StateAccelerator[INITIAL_STATE_CAPACITY];
   private boolean[] accelChecked = new boolean[INITIAL_STATE_CAPACITY];
   private boolean[] accelSkipsNonAscii = new boolean[INITIAL_STATE_CAPACITY];
+
+  /**
+   * Per-state consecutive short self-loop skips while armed ({@code >= 0}), or {@code -1} while
+   * demoted.
+   */
+  private byte[] accelShortSkips = new byte[INITIAL_STATE_CAPACITY];
 
   /** States without live attempts except the fresh one, where a new search could start. */
   private boolean[] startLikeOf = new boolean[INITIAL_STATE_CAPACITY];
@@ -262,6 +286,10 @@ final class StartRegisterSearch {
   private int searchEnd;
   private int nativeScanUnits;
   private int searchEvents;
+  private int demotedAccelCount;
+  private int accelResumePos = Integer.MAX_VALUE;
+  private int accelBackoffWindow = ACCEL_INITIAL_BACKOFF;
+  private int accelBackoffRemaining;
 
   @ColdPath("Setup.")
   private StartRegisterSearch(
@@ -303,8 +331,10 @@ final class StartRegisterSearch {
       this.eotColumn = 128;
     }
     this.row = nonAsciiBounds != null ? eotColumn + 1 : eotColumn + 2;
-    // Per-row metadata includes one int, four flags, two references, and hash table buckets.
-    this.cacheRowBytes = (row + 1L) * Integer.BYTES + 4L * Byte.BYTES + 5L * REFERENCE_BYTES;
+    this.rowMultiplier = Math.ceilDiv(1L << Integer.SIZE, row);
+    // Per-row metadata includes one int, five byte/boolean flags, two references, and hash table
+    // buckets.
+    this.cacheRowBytes = (row + 1L) * Integer.BYTES + 5L * Byte.BYTES + 5L * REFERENCE_BYTES;
     // Four rows fit easily even at the maximum width allowed above. Program-sized search
     // scratch and the non-ASCII boundaries are independent of the cache.
     this.transitions = new int[row * INITIAL_STATE_CAPACITY];
@@ -477,16 +507,48 @@ final class StartRegisterSearch {
     return resets;
   }
 
+  /** Number of currently demoted accelerated states, for tests. */
+  int demotedAccelCountForTesting() {
+    return demotedAccelCount;
+  }
+
   private long searchWithColumns(InputScanner text, int startPos) {
     if (leadingExpansionCursor != null) {
       leadingExpansionCursor.reset();
+    }
+    searchEnd = startPos;
+    if (demotedAccelCount > 0) {
+      if (accelBackoffRemaining <= 0) {
+        rearmAccelerations();
+      } else {
+        accelResumePos = addSaturated(startPos, accelBackoffRemaining);
+      }
+    } else {
+      accelResumePos = Integer.MAX_VALUE;
     }
     // Pure-ASCII UTF-8 searches keep the shared 128-entry table; nonAsciiColumn widens it lazily on
     // the first decoded code point below Dfa.LOW_LIMIT.
     if (lowColumns == null || (lowColumns.length == 128 && !(text instanceof Utf8InputScanner))) {
       lowColumns = text instanceof Utf8InputScanner ? AsciiColumns.COLUMNS : buildLowColumns();
     }
-    return search(text, startPos);
+    long result = search(text, startPos);
+    if (demotedAccelCount > 0) {
+      int scannedEnd = Math.max(searchEnd, startPos + 1);
+      accelBackoffRemaining = Math.max(0, accelResumePos - scannedEnd);
+    }
+    return result;
+  }
+
+  private int initialResumePos(InputScanner text) {
+    return startPolicy(text) != null ? AdaptiveBackoff.resumePos(startBackoff) : Integer.MAX_VALUE;
+  }
+
+  private int initialHandoffPos(int startPos) {
+    return handoffLimit(startPos, Math.min(START_LOOP_HANDOFF_DISTANCE, handoffDistance));
+  }
+
+  private static int addSaturated(int pos, int delta) {
+    return pos > Integer.MAX_VALUE - delta ? Integer.MAX_VALUE : pos + delta;
   }
 
   @MaxBytecodeSize(
@@ -512,13 +574,12 @@ final class StartRegisterSearch {
     int row = this.row;
     int stateOffset = s.id * row;
     // The first position at which the start accelerator may run, or MAX_VALUE when it never may.
-    int resumePos =
-        startPolicy(text) != null ? AdaptiveBackoff.resumePos(startBackoff) : Integer.MAX_VALUE;
+    int resumePos = initialResumePos(text);
     // Set on entering a start-like state, with no match seen, when a handoff or skip may be due.
     boolean startEntry = false;
     // Where a handoff becomes due. Leaving the start-like states takes an event (the attempt that
     // leaves needs a register), which selects the failed-attempt distance.
-    int handoffPos = handoffLimit(startPos, Math.min(START_LOOP_HANDOFF_DISTANCE, handoffDistance));
+    int handoffPos = initialHandoffPos(startPos);
     int fullHandoffPos = handoffLimit(startPos, handoffDistance);
     int blindEvents = 0;
     int events = 0;
@@ -544,7 +605,8 @@ final class StartRegisterSearch {
       // ch and t describe pos.
       int ch = -1;
       int t = 0;
-      while (pos < len) {
+      int limit = Math.min(len, accelResumePos);
+      while (pos < limit) {
         ch = text.lowAt(pos);
         if (ch < 0) {
           break;
@@ -585,7 +647,11 @@ final class StartRegisterSearch {
       int cp;
       int nextPos;
       int column;
-      if (pos >= len) {
+      if (pos >= limit) {
+        if (pos < len) {
+          rearmAccelerations();
+          continue;
+        }
         cp = -1;
         nextPos = pos;
         column = eotColumn;
@@ -605,8 +671,8 @@ final class StartRegisterSearch {
         t = transitions[stateOffset + column];
       }
       if (t == ACCEL) {
-        pos = selfLoopEnd(text, stateOffset, nextPos, len);
-        continue;
+        nextPos = selfLoopEnd(text, stateOffset, nextPos, len);
+        t = selfLoopTransition(stateOffset);
       }
       if (t == 0) {
         t = computeTransition(stateOffset, cp, column);
@@ -661,7 +727,7 @@ final class StartRegisterSearch {
         return stop(finish(matchStart, matchEnd), nextPos);
       }
       if (r0 < 0 && blindFallback(startPos, nextPos, ++blindEvents)) {
-        return FALLBACK;
+        return stop(FALLBACK, nextPos);
       }
       stateOffset = next * row;
       pos = nextPos;
@@ -674,17 +740,73 @@ final class StartRegisterSearch {
     return result;
   }
 
+  private int stateId(int offset) {
+    return (int) ((offset * rowMultiplier) >>> Integer.SIZE);
+  }
+
+  /** Returns the plain transition tag (with any MATCH0/MATCH1 bit) for an accelerated self-loop. */
+  private int selfLoopTransition(int stateOffset) {
+    int rank = matchRankOf[stateId(stateOffset)];
+    return rank == 0 ? stateOffset | MATCH0 : rank == 1 ? stateOffset | MATCH1 : stateOffset;
+  }
+
   /** Skips a plain self-loop without changing its registers. */
   private int selfLoopEnd(InputScanner text, int stateOffset, int nextPos, int len) {
-    int sid = stateOffset / row;
+    int sid = stateId(stateOffset);
     int escape =
         accelSkipsNonAscii[sid]
             ? StateAccelerator.findNextEscape(accelOf[sid], text, nextPos, len)
             : StateAccelerator.findNextAsciiOrNonAsciiEscape(accelOf[sid], text, nextPos, len);
     int end = escape < 0 ? len : escape;
+    int skipped = end - nextPos;
     nativeScanUnits +=
-        StateAccelerator.cheapScanUnits(accelOf[sid], text, end - nextPos, accelSkipsNonAscii[sid]);
+        StateAccelerator.cheapScanUnits(accelOf[sid], text, skipped, accelSkipsNonAscii[sid]);
+    if (escape >= 0 && skipped < ACCEL_MIN_PROFITABLE_SKIP) {
+      if (++accelShortSkips[sid] >= ACCEL_SHORT_SKIP_LIMIT) {
+        demoteAcceleration(sid, stateOffset, end);
+      }
+    } else {
+      accelShortSkips[sid] = 0;
+      accelBackoffWindow = ACCEL_INITIAL_BACKOFF;
+    }
     return end;
+  }
+
+  @ColdPath("Runs only after consecutive short self-loop skips.")
+  private void demoteAcceleration(int sid, int stateOffset, int pos) {
+    int plain = selfLoopTransition(stateOffset);
+    int base = sid * row;
+    for (int ch = 0; ch < 128; ch++) {
+      if (transitions[base + ch] == ACCEL) {
+        transitions[base + ch] = plain;
+      }
+    }
+    accelShortSkips[sid] = -1;
+    demotedAccelCount++;
+    int resume = addSaturated(pos, accelBackoffWindow);
+    if (resume < accelResumePos) {
+      accelResumePos = resume;
+    }
+  }
+
+  @ColdPath("Runs occasionally after demoted acceleration backs off.")
+  private void rearmAccelerations() {
+    for (int sid = 1; sid < nextStateId; sid++) {
+      if (accelShortSkips[sid] < 0) {
+        int base = sid * row;
+        int plain = selfLoopTransition(base);
+        for (int ch = 0; ch < 128; ch++) {
+          if (transitions[base + ch] == plain) {
+            transitions[base + ch] = ACCEL;
+          }
+        }
+        accelShortSkips[sid] = 0;
+      }
+    }
+    demotedAccelCount = 0;
+    accelResumePos = Integer.MAX_VALUE;
+    accelBackoffRemaining = 0;
+    accelBackoffWindow = Math.min(ACCEL_MAX_BACKOFF, accelBackoffWindow << 1);
   }
 
   /** Visible for testing. */
@@ -943,7 +1065,12 @@ final class StartRegisterSearch {
     Arrays.fill(accelOf, null);
     Arrays.fill(accelChecked, false);
     Arrays.fill(accelSkipsNonAscii, false);
+    Arrays.fill(accelShortSkips, (byte) 0);
     infoCount = 0;
+    demotedAccelCount = 0;
+    accelResumePos = Integer.MAX_VALUE;
+    accelBackoffWindow = ACCEL_INITIAL_BACKOFF;
+    accelBackoffRemaining = 0;
   }
 
   /** Clears the cache and shrinks its arrays back to their initial size. */
@@ -962,6 +1089,7 @@ final class StartRegisterSearch {
     accelOf = Arrays.copyOf(accelOf, capacity);
     accelChecked = Arrays.copyOf(accelChecked, capacity);
     accelSkipsNonAscii = Arrays.copyOf(accelSkipsNonAscii, capacity);
+    accelShortSkips = Arrays.copyOf(accelShortSkips, capacity);
     startLikeOf = Arrays.copyOf(startLikeOf, capacity);
   }
 
@@ -1190,15 +1318,18 @@ final class StartRegisterSearch {
    * self-loop, and marks those self-loops. Like {@code Dfa.analyzeStateAcceleration}, it compares
    * successors without building states or caching other transitions.
    */
+  @ColdPath("Runs at most once per cached state.")
   private boolean analyzeAcceleration(St s) {
     // Start-like states skip ahead only through the start accelerator and its backoff, as in Dfa:
     // an escape scan from every failed candidate would cost a call per candidate.
-    if (s.matchRank != NONE || s.pcs.length == 0 || startLikeOf[s.id]) {
+    if (s.pcs.length == 0
+        || startLikeOf[s.id]
+        || (s.matchRank != NONE
+            && ((s.matchRank != 0 && s.matchRank != 1) || s.highestPriorityMatch))) {
       return false;
     }
     for (int pc : s.pcs) {
-      int op = prog.opCode(pc);
-      if (op == InstOp.OP_EMPTY_WIDTH || op == InstOp.OP_MATCH) {
+      if (prog.opCode(pc) == InstOp.OP_EMPTY_WIDTH) {
         return false;
       }
     }
@@ -1214,6 +1345,7 @@ final class StartRegisterSearch {
     }
     StateAccelerator accelerator =
         switch (escapeCount) {
+          case 0 -> StateAccelerator.NoAsciiEscape.INSTANCE;
           case 1 -> new StateAccelerator.SingleAsciiEscape(escapes[0]);
           case 2 -> new StateAccelerator.AsciiPairEscape(escapes[0], escapes[1]);
           case 3 -> new StateAccelerator.AsciiTripleEscape(escapes[0], escapes[1], escapes[2]);

@@ -74,6 +74,16 @@ interface VectorScanProvider {
     return UNSUPPORTED;
   }
 
+  /** Returns the first non-ASCII byte position, {@code -1} when absent, or {@link #UNSUPPORTED}. */
+  default int indexOfNonAscii(byte[] bytes, int offset, int length, int start) {
+    return UNSUPPORTED;
+  }
+
+  /** Returns a match position, {@code -1} when absent, or {@link #UNSUPPORTED}. */
+  default int indexOfByteOrNonAscii(byte[] bytes, int offset, int length, byte target, int start) {
+    return UNSUPPORTED;
+  }
+
   /** Returns a match position, {@code -1} when absent, or {@link #UNSUPPORTED}. */
   int indexOfAsciiClass(byte[] bytes, int offset, int length, int[] ranges, int start);
 
@@ -83,7 +93,19 @@ interface VectorScanProvider {
   }
 
   /** Returns a match position, {@code -1} when absent, or {@link #UNSUPPORTED}. */
+  default int indexOfBytePairOrNonAscii(
+      byte[] bytes, int offset, int length, byte b0, byte b1, int start) {
+    return UNSUPPORTED;
+  }
+
+  /** Returns a match position, {@code -1} when absent, or {@link #UNSUPPORTED}. */
   default int indexOfByteTriple(
+      byte[] bytes, int offset, int length, byte b0, byte b1, byte b2, int start) {
+    return UNSUPPORTED;
+  }
+
+  /** Returns a match position, {@code -1} when absent, or {@link #UNSUPPORTED}. */
+  default int indexOfByteTripleOrNonAscii(
       byte[] bytes, int offset, int length, byte b0, byte b1, byte b2, int start) {
     return UNSUPPORTED;
   }

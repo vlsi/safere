@@ -251,6 +251,174 @@ class StartRegisterWorkTest {
     assertThat(slots).isLessThanOrEqualTo(8L * width);
   }
 
+  @Test
+  void stateAccelerationResumesOnLongSpansAfterShortSkipsInDfaAndStartRegisterSearch() {
+    String singleSearchInput = "foo" + "abx".repeat(130) + "c".repeat(65_536) + "xy";
+    Pattern nested = Pattern.compile("foo(?:[^x]*x)*y");
+    for (boolean utf8 : new boolean[] {false, true}) {
+      InputScanner scanner =
+          utf8
+              ? new Utf8InputScanner(singleSearchInput.getBytes(UTF_8))
+              : new StringInputScanner(singleSearchInput);
+
+      StartRegisterSearch srs = nested.startRegisterSearch(new Pattern.ThreadCache());
+      assertThat(srs).isNotNull();
+      long srsSteps =
+          WorkCounter.countForwardDfaStepsForTesting(() ->
+              assertThat(srs.find(scanner, 0, AdaptiveBackoff.NEUTRAL))
+                  .isEqualTo(singleSearchInput.length()));
+      assertThat(srs.demotedAccelCountForTesting()).isZero();
+      assertThat(srsSteps)
+          .as("StartRegisterSearch single-search recovery (utf8=%s)", utf8)
+          .isLessThan(2_000L);
+
+      Dfa dfa = nested.forwardFirstMatchDfa();
+      long dfaSteps =
+          WorkCounter.countForwardDfaStepsForTesting(() -> {
+            Dfa.SearchResult res = dfa.doSearch(scanner, 0, true, false);
+            assertThat(res).isNotNull();
+            assertThat(res.matched()).isTrue();
+            assertThat(res.pos()).isEqualTo(singleSearchInput.length());
+          });
+      assertThat(dfaSteps).as("Dfa single-search recovery (utf8=%s)", utf8).isLessThan(2_000L);
+    }
+
+    // Cross-search recovery after cooldown / demotion across both anchored [^x]* and non-DOTALL .*.
+    // Pad warm-up inputs past the 16-unit minimum skip threshold so Dfa.tryStateAcceleration
+    // actually runs and enters cooldown before the long search.
+    for (String regex : new String[] {"foo[^x]*xy", "foo(?:[^x]*x)*y", "foo=.*"}) {
+      Pattern pattern = Pattern.compile(regex);
+      String shortInput =
+          regex.contains("=") ? "foo=ab\n" + " ".repeat(32) : "fooabxy" + " ".repeat(32);
+      int expectedShortEnd = regex.contains("=") ? 6 : 7;
+      String longInput =
+          regex.contains("=") ? "foo=" + "c".repeat(65_536) : "foo" + "c".repeat(65_536) + "xy";
+      for (boolean utf8 : new boolean[] {false, true}) {
+        InputScanner shortScanner =
+            utf8
+                ? new Utf8InputScanner(shortInput.getBytes(UTF_8))
+                : new StringInputScanner(shortInput);
+        InputScanner longScanner =
+            utf8
+                ? new Utf8InputScanner(longInput.getBytes(UTF_8))
+                : new StringInputScanner(longInput);
+
+        StartRegisterSearch srs = pattern.startRegisterSearch(new Pattern.ThreadCache());
+        if (srs == null) {
+          srs = StartRegisterSearch.create(pattern.flatDfaProg(), null, null);
+        }
+        assertThat(srs).isNotNull();
+        StartRegisterSearch activeSrs = srs;
+        for (int i = 0; i < 128; i++) {
+          assertThat(activeSrs.find(shortScanner, 0, AdaptiveBackoff.NEUTRAL))
+              .isEqualTo(expectedShortEnd);
+        }
+        assertThat(activeSrs.demotedAccelCountForTesting())
+            .as("StartRegisterSearch warm-up must demote %s (utf8=%s)", regex, utf8)
+            .isPositive();
+        long srsSteps =
+            WorkCounter.countForwardDfaStepsForTesting(() ->
+                assertThat(activeSrs.find(longScanner, 0, AdaptiveBackoff.NEUTRAL))
+                    .isEqualTo(longInput.length()));
+        assertThat(activeSrs.demotedAccelCountForTesting())
+            .as("StartRegisterSearch must re-arm %s (utf8=%s)", regex, utf8)
+            .isZero();
+        assertThat(srsSteps)
+            .as("StartRegisterSearch cross-search recovery %s (utf8=%s)", regex, utf8)
+            .isLessThan(2_000L);
+
+        Dfa dfa = pattern.forwardFirstMatchDfa();
+        for (int i = 0; i < 16; i++) {
+          Dfa.SearchResult shortRes = dfa.doSearch(shortScanner, 0, true, false);
+          assertThat(shortRes).isNotNull();
+          assertThat(shortRes.matched()).isTrue();
+          assertThat(shortRes.pos()).isEqualTo(expectedShortEnd);
+        }
+        assertThat(dfa.stateAccelCooldownForTesting())
+            .as("Dfa warm-up must enter cooldown for %s (utf8=%s)", regex, utf8)
+            .isPositive();
+        long dfaSteps =
+            WorkCounter.countForwardDfaStepsForTesting(() -> {
+              Dfa.SearchResult longRes = dfa.doSearch(longScanner, 0, true, false);
+              assertThat(longRes).isNotNull();
+              assertThat(longRes.matched()).isTrue();
+              assertThat(longRes.pos()).isEqualTo(longInput.length());
+            });
+        assertThat(dfa.stateAccelCooldownForTesting())
+            .as("Dfa must clear cooldown after recovery for %s (utf8=%s)", regex, utf8)
+            .isZero();
+        assertThat(dfaSteps)
+            .as("Dfa cross-search recovery %s (utf8=%s)", regex, utf8)
+            .isLessThan(2_000L);
+      }
+    }
+
+    // Cross-search recovery in StartRegisterSearch when each subsequent find() is shorter than
+    // the backoff window (200 < 256): carried remaining backoff must re-arm acceleration.
+    Pattern quoted = Pattern.compile("\"[^\"]*\"");
+    String shortQuoted = "\"ab\"";
+    String mediumQuoted = "\"" + "a".repeat(198) + "\"";
+    for (boolean utf8 : new boolean[] {false, true}) {
+      StartRegisterSearch srs = quoted.startRegisterSearch(new Pattern.ThreadCache());
+      if (srs == null) {
+        srs = StartRegisterSearch.create(quoted.flatDfaProg(), null, null);
+      }
+      assertThat(srs).isNotNull();
+      StartRegisterSearch activeSrs = srs;
+      InputScanner shortScanner =
+          utf8
+              ? new Utf8InputScanner(shortQuoted.getBytes(UTF_8))
+              : new StringInputScanner(shortQuoted);
+      for (int i = 0; i < 128; i++) {
+        assertThat(activeSrs.find(shortScanner, 0, AdaptiveBackoff.NEUTRAL))
+            .isEqualTo(shortQuoted.length());
+      }
+      assertThat(activeSrs.demotedAccelCountForTesting())
+          .as("quoted warm-up must demote StartRegisterSearch (utf8=%s)", utf8)
+          .isPositive();
+      InputScanner mediumScanner =
+          utf8
+              ? new Utf8InputScanner(mediumQuoted.getBytes(UTF_8))
+              : new StringInputScanner(mediumQuoted);
+      long steps =
+          WorkCounter.countForwardDfaStepsForTesting(() -> {
+            for (int i = 0; i < 500; i++) {
+              assertThat(activeSrs.find(mediumScanner, 0, AdaptiveBackoff.NEUTRAL))
+                  .isEqualTo(mediumQuoted.length());
+            }
+          });
+      assertThat(activeSrs.demotedAccelCountForTesting())
+          .as("sub-window finds must re-arm StartRegisterSearch (utf8=%s)", utf8)
+          .isZero();
+      // 500 x 200 = 100,000 units; with acceleration resumed, forward DFA steps stay < 5,000.
+      assertThat(steps)
+          .as("sub-window finds must accelerate after re-arming (utf8=%s)", utf8)
+          .isLessThan(5_000L);
+    }
+
+    // Per-state isolation in StartRegisterSearch: demoting state A must not delay acceleration
+    // of a distinct state B reached immediately afterwards on either String or UTF-8.
+    Pattern twoStates = Pattern.compile("foo(?:[^x]*x)*bar[^y]*y");
+    String twoStateInput = "foo" + "abx".repeat(130) + "bar" + "z".repeat(2_048) + "y";
+    for (boolean utf8 : new boolean[] {false, true}) {
+      InputScanner scanner =
+          utf8
+              ? new Utf8InputScanner(twoStateInput.getBytes(UTF_8))
+              : new StringInputScanner(twoStateInput);
+      StartRegisterSearch srs = twoStates.startRegisterSearch(new Pattern.ThreadCache());
+      assertThat(srs).isNotNull();
+      long steps =
+          WorkCounter.countForwardDfaStepsForTesting(() ->
+              assertThat(srs.find(scanner, 0, AdaptiveBackoff.NEUTRAL))
+                  .isEqualTo(twoStateInput.length()));
+      // State A consumes ~270 forward steps across the 130 short "abx" groups; State B must
+      // accelerate immediately (no 256-unit backoff wait inherited from state A).
+      assertThat(steps)
+          .as("StartRegisterSearch per-state isolation (utf8=%s)", utf8)
+          .isLessThan(450L);
+    }
+  }
+
   private static Runnable coldSearch(String regex, String input) {
     Pattern pattern = Pattern.compile(regex);
     StartRegisterSearch search = StartRegisterSearch.create(pattern.flatDfaProg(), null, null);

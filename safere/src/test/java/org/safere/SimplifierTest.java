@@ -9,8 +9,10 @@ package org.safere;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.List;
+import java.util.regex.PatternSyntaxException;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -333,7 +335,73 @@ class SimplifierTest {
         Arguments.of("(?:(?:a){1,}){0,}", "a*"),
         Arguments.of("(?:(?:a){1,}){0,1}", "a*"),
         Arguments.of("(?:(?:a){0,1}){0,}", "a*"),
-        Arguments.of("(?:(?:a){0,1}){1,}", "a*"));
+        Arguments.of("(?:(?:a){0,1}){1,}", "a*"),
+
+        // Nested CONCAT / NON_CAPTURE flattening and adjacent repeat coalescing.
+        Arguments.of(".*(?:.*=.*)", ".*=.*"),
+        Arguments.of(".*(?:.*=.*).*", ".*=.*"),
+        Arguments.of(".*(?:.*=(?:.*=.*))", ".*=.*=.*"),
+        Arguments.of(".*(?:[\\s\\S]*=.*)", ".*=.*"),
+        Arguments.of(".*(?:a{0}.*=.*)", ".*=.*"),
+        Arguments.of(".*(?:.*=.*)?", ".*(?:.*=.*)?"),
+        Arguments.of(".*(.*=.*)", ".*(.*=.*)"),
+        Arguments.of(".*(?:.*?=.*)", ".*.*?=.*"),
+        Arguments.of(".*?(?:.*=.*)", ".*?.*=.*"));
+  }
+
+  @Test
+  void nestedNonDotallConcatFlatteningUnlocksLeadingExpansionAndWholeInput() {
+    Pattern nested = Pattern.compile(".*(?:.*=.*)");
+    assertThat(nested.stringStartAccelerator())
+        .isInstanceOf(StringStartAccelerator.LeadingExpansion.class);
+    assertThat(nested.utf8StartAccelerator())
+        .isInstanceOf(Utf8StartAccelerator.LeadingExpansion.class);
+
+    Pattern dotallNested = Pattern.compile("(?s).*(?:.*=.*)");
+    assertThat(dotallNested.wholeInputOnMatch()).isTrue();
+    assertThat(dotallNested.existenceStringAccelerator()).isNotNull();
+    assertThat(dotallNested.existenceUtf8Accelerator()).isNotNull();
+
+    Pattern dotallFullClass = Pattern.compile("(?s).*(?:[\\s\\S]*=.*)");
+    assertThat(dotallFullClass.wholeInputOnMatch()).isTrue();
+
+    // Capturing groups and mixed flags/greediness must remain distinct.
+    Pattern captured = Pattern.compile(".*(.*=.*)");
+    assertThat(captured.matcher("abc=def").matches()).isTrue();
+    Matcher m = captured.matcher("abc=def");
+    assertThat(m.find()).isTrue();
+    assertThat(m.group(1)).isEqualTo("=def");
+
+    Pattern mixedFlags = Pattern.compile("(?d).*(?:(?-d).*=.*)");
+    assertThat(mixedFlags.matcher("a\rb=c").find()).isTrue();
+    assertThat(mixedFlags.matcher("a\rb=c").matches()).isTrue();
+  }
+
+  @Test
+  void deeplyNestedConcatGroupsFlattenIterativelyWithoutStackOverflow() {
+    String regex = "(?:".repeat(5_000) + "a" + "b)".repeat(5_000);
+    Regexp parsed = Parser.parse(regex, FLAGS);
+    Regexp simplified = Simplifier.simplify(parsed);
+    assertThat(simplified.op).isEqualTo(RegexpOp.CONCAT);
+    assertThat(simplified.subs).noneMatch(sub -> sub.op == RegexpOp.CONCAT);
+    assertThat(simplified.toString()).isEqualTo("a" + "b".repeat(5_000));
+  }
+
+  @Test
+  void oversizedSharedRepeatConcatRejectsWithPatternSyntaxExceptionWithoutExpanding() {
+    // Regression for bounded CONCAT flattening in SimplifyWalker: simplifyRepeat shares one inner
+    // CONCAT across 1,000 repeat references, so SimplifyWalker must not expand 1,000 * k nodes
+    // before Compiler enforces its instruction budget.
+    String oversized = "x(?:" + "[ab]c".repeat(50_000) + "){1000}";
+    assertThatThrownBy(() -> Pattern.compile(oversized)).isInstanceOf(PatternSyntaxException.class);
+
+    // Medium shared repeat above the flattening cap remains nested rather than expanding in memory.
+    String nestedRepeat = "x(?:" + "[ab]c".repeat(100) + "){100}";
+    Regexp simplified = Simplifier.simplify(Parser.parse(nestedRepeat, FLAGS));
+    assertThat(simplified.op).isEqualTo(RegexpOp.CONCAT);
+    assertThat(simplified.subs).hasSize(2);
+    assertThat(simplified.subs.get(1).op).isEqualTo(RegexpOp.CONCAT);
+    assertThat(simplified.subs.get(1).subs).hasSize(100);
   }
 
   @ParameterizedTest(name = "[{index}] simplify({0}) = {1}")

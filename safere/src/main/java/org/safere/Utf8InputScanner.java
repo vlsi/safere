@@ -50,6 +50,35 @@ final class Utf8InputScanner extends ByteSwarScan implements InputScanner {
   }
 
   @Override
+  public int indexOfNonAscii(int fromIndex, int limit) {
+    int start = Math.max(0, fromIndex);
+    int scanLen = Math.min(length, limit);
+    if (start >= scanLen) {
+      return -1;
+    }
+    if (WorkCounterConfig.ENABLED) {
+      for (int position = start; position < scanLen; position++) {
+        WorkCounter.record();
+        if (unsignedByteAt(position) >= 0x80) {
+          return position;
+        }
+      }
+      return -1;
+    }
+    int window = scanLen - start;
+    VectorScanProvider byteProvider = VectorScanProviders.providerFor(ScanKind.BYTE, window);
+    if (byteProvider != null) {
+      int idx = byteProvider.indexOfNonAscii(bytes, offset, scanLen, start);
+      if (idx != VectorScanProvider.UNSUPPORTED) {
+        ScanAudit.record(ScanKind.BYTE, ScanDirection.FORWARD, window, ScanPath.VECTOR);
+        return idx;
+      }
+    }
+    ScanAudit.record(ScanKind.BYTE, ScanDirection.FORWARD, window, ScanPath.SWAR);
+    return ByteSwarScan.indexOfNonAscii(bytes, offset, scanLen, start);
+  }
+
+  @Override
   public int indexOfAscii(int ascii, int fromIndex, int limit) {
     int start = Math.max(0, fromIndex);
     int scanLen = Math.min(length, limit);
@@ -86,6 +115,16 @@ final class Utf8InputScanner extends ByteSwarScan implements InputScanner {
       }
       return -1;
     }
+    int window = scanLen - start;
+    VectorScanProvider byteProvider = VectorScanProviders.providerFor(ScanKind.BYTE, window);
+    if (byteProvider != null) {
+      int idx = byteProvider.indexOfByteOrNonAscii(bytes, offset, scanLen, (byte) ascii, start);
+      if (idx != VectorScanProvider.UNSUPPORTED) {
+        ScanAudit.record(ScanKind.BYTE, ScanDirection.FORWARD, window, ScanPath.VECTOR);
+        return idx;
+      }
+    }
+    ScanAudit.record(ScanKind.BYTE, ScanDirection.FORWARD, window, ScanPath.SWAR);
     return ByteSwarScan.indexOfByteOrNonAscii(bytes, offset, scanLen, (byte) ascii, start);
   }
 
@@ -141,6 +180,18 @@ final class Utf8InputScanner extends ByteSwarScan implements InputScanner {
       }
       return -1;
     }
+    int window = scanLen - start;
+    VectorScanProvider pairProvider = VectorScanProviders.providerFor(ScanKind.PAIR, window);
+    if (pairProvider != null) {
+      int idx =
+          pairProvider.indexOfBytePairOrNonAscii(
+              bytes, offset, scanLen, (byte) c1, (byte) c2, start);
+      if (idx != VectorScanProvider.UNSUPPORTED) {
+        ScanAudit.record(ScanKind.PAIR, ScanDirection.FORWARD, window, ScanPath.VECTOR);
+        return idx;
+      }
+    }
+    ScanAudit.record(ScanKind.PAIR, ScanDirection.FORWARD, window, ScanPath.SWAR);
     return ByteSwarScan.indexOfBytePairOrNonAscii(
         bytes, offset, scanLen, (byte) c1, (byte) c2, start);
   }
@@ -183,6 +234,18 @@ final class Utf8InputScanner extends ByteSwarScan implements InputScanner {
       }
       return -1;
     }
+    int window = scanLen - start;
+    VectorScanProvider tripleProvider = VectorScanProviders.providerFor(ScanKind.TRIPLE, window);
+    if (tripleProvider != null) {
+      int idx =
+          tripleProvider.indexOfByteTripleOrNonAscii(
+              bytes, offset, scanLen, (byte) c1, (byte) c2, (byte) c3, start);
+      if (idx != VectorScanProvider.UNSUPPORTED) {
+        ScanAudit.record(ScanKind.TRIPLE, ScanDirection.FORWARD, window, ScanPath.VECTOR);
+        return idx;
+      }
+    }
+    ScanAudit.record(ScanKind.TRIPLE, ScanDirection.FORWARD, window, ScanPath.SWAR);
     return ByteSwarScan.indexOfByteTripleOrNonAscii(
         bytes, offset, scanLen, (byte) c1, (byte) c2, (byte) c3, start);
   }
@@ -599,7 +662,8 @@ final class Utf8InputScanner extends ByteSwarScan implements InputScanner {
     }
     if (!WorkCounterConfig.ENABLED) {
       if (literal.length == 1) {
-        return indexOfByte(literal[0], start);
+        int pos = Math.max(0, start);
+        return pos < length ? scanByte(length, literal[0], pos) : -1;
       }
       if (shifts != null) {
         // Both searches beat the linear scan, but they win over different ranges. The skip loop

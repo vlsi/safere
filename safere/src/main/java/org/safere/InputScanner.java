@@ -41,6 +41,12 @@ sealed interface InputScanner
   int indexOfCodePointClass(int[] ranges, long bitmap0, long bitmap1, int start, int limit);
 
   /**
+   * Returns the first index in {@code [fromIndex, limit)} containing a non-ASCII code unit, or
+   * {@code -1} if all code units in the range are ASCII.
+   */
+  int indexOfNonAscii(int fromIndex, int limit);
+
+  /**
    * Returns the first index in {@code [fromIndex, limit)} containing {@code ascii}, or {@code -1}
    * if none exists.
    */

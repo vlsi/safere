@@ -6,6 +6,7 @@
 package org.safere;
 
 final class StringInputScanner implements InputScanner {
+  private static final int ESCAPE_SCALAR_PROLOGUE = 16;
   private static final int SMALL_SET_SCALAR_PROLOGUE = 16;
   private static final int SMALL_SET_INITIAL_SEARCH_WINDOW = 64;
   private static final int SMALL_SET_SEARCH_WINDOW = 4096;
@@ -42,14 +43,57 @@ final class StringInputScanner implements InputScanner {
   }
 
   @Override
+  public int indexOfNonAscii(int fromIndex, int limit) {
+    return indexOfNonAscii(text, fromIndex, limit);
+  }
+
+  static int indexOfNonAscii(String text, int fromIndex, int limit) {
+    int start = Math.max(0, fromIndex);
+    int end = Math.min(limit, text.length());
+    if (start >= end) {
+      return -1;
+    }
+    if (WorkCounterConfig.ENABLED) {
+      for (int i = start; i < end; i++) {
+        WorkCounter.record();
+        if (text.charAt(i) >= 0x80) {
+          return i;
+        }
+      }
+      return -1;
+    }
+    int pos = start;
+    int scalarEnd = pos + Math.min(ESCAPE_SCALAR_PROLOGUE, end - pos);
+    for (; pos < scalarEnd; pos++) {
+      if (text.charAt(pos) >= 0x80) {
+        return pos;
+      }
+    }
+    int window = SMALL_SET_INITIAL_SEARCH_WINDOW;
+    while (pos < end) {
+      int windowEnd = pos + Math.min(window, end - pos);
+      if (hasNonAscii(text, pos, windowEnd)) {
+        return findFirstNonAscii(text, pos, windowEnd);
+      }
+      pos = windowEnd;
+      window = Math.min(SMALL_SET_SEARCH_WINDOW, window * 2);
+    }
+    return -1;
+  }
+
+  @Override
   public int indexOfAscii(int ascii, int fromIndex, int limit) {
     return indexOfAscii(text, ascii, fromIndex, limit);
   }
 
   static int indexOfAscii(String text, int ascii, int fromIndex, int limit) {
+    int start = Math.max(0, fromIndex);
+    int end = Math.min(limit, text.length());
+    if (start >= end) {
+      return -1;
+    }
     if (WorkCounterConfig.ENABLED) {
-      int end = Math.min(limit, text.length());
-      for (int i = Math.max(0, fromIndex); i < end; i++) {
+      for (int i = start; i < end; i++) {
         WorkCounter.record();
         if (text.charAt(i) == ascii) {
           return i;
@@ -57,79 +101,352 @@ final class StringInputScanner implements InputScanner {
       }
       return -1;
     }
-    int idx = text.indexOf(ascii, fromIndex);
-    return (idx >= 0 && idx < limit) ? idx : -1;
+    return text.indexOf(ascii, start, end);
   }
 
   @Override
   public int indexOfAsciiOrNonAscii(int ascii, int fromIndex, int limit) {
+    return indexOfAsciiOrNonAscii(text, ascii, fromIndex, limit);
+  }
+
+  static int indexOfAsciiOrNonAscii(String text, int ascii, int fromIndex, int limit) {
+    int start = Math.max(0, fromIndex);
     int end = Math.min(limit, text.length());
-    for (int i = Math.max(0, fromIndex); i < end; i++) {
-      if (WorkCounterConfig.ENABLED) {
+    if (start >= end) {
+      return -1;
+    }
+    if (WorkCounterConfig.ENABLED) {
+      for (int i = start; i < end; i++) {
         WorkCounter.record();
+        char ch = text.charAt(i);
+        if (ch == ascii || ch >= 0x80) {
+          return i;
+        }
       }
-      char ch = text.charAt(i);
+      return -1;
+    }
+    int pos = start;
+    int scalarEnd = pos + Math.min(ESCAPE_SCALAR_PROLOGUE, end - pos);
+    for (; pos < scalarEnd; pos++) {
+      char ch = text.charAt(pos);
       if (ch == ascii || ch >= 0x80) {
-        return i;
+        return pos;
       }
+    }
+    return indexOfAsciiOrNonAsciiWindowed(text, ascii, pos, end);
+  }
+
+  private static int indexOfAsciiOrNonAsciiWindowed(String text, int ascii, int pos, int end) {
+    int window = SMALL_SET_INITIAL_SEARCH_WINDOW;
+    while (pos < end) {
+      int windowEnd = pos + Math.min(window, end - pos);
+      int found = text.indexOf(ascii, pos, windowEnd);
+      if (found == pos) {
+        return pos;
+      }
+      int checkEnd = found >= 0 ? found : windowEnd;
+      if (hasNonAscii(text, pos, checkEnd)) {
+        return findFirstNonAscii(text, pos, checkEnd);
+      }
+      if (found >= 0) {
+        return found;
+      }
+      pos = windowEnd;
+      window = Math.min(SMALL_SET_SEARCH_WINDOW, window * 2);
     }
     return -1;
   }
 
   @Override
   public int indexOfAsciiPair(int c1, int c2, int fromIndex, int limit) {
+    return indexOfAsciiPair(text, c1, c2, fromIndex, limit);
+  }
+
+  static int indexOfAsciiPair(String text, int c1, int c2, int fromIndex, int limit) {
+    int start = Math.max(0, fromIndex);
     int end = Math.min(limit, text.length());
-    for (int i = Math.max(0, fromIndex); i < end; i++) {
-      if (WorkCounterConfig.ENABLED) {
+    if (start >= end) {
+      return -1;
+    }
+    if (WorkCounterConfig.ENABLED) {
+      for (int i = start; i < end; i++) {
         WorkCounter.record();
+        char ch = text.charAt(i);
+        if (ch == c1 || ch == c2) {
+          return i;
+        }
       }
-      char ch = text.charAt(i);
+      return -1;
+    }
+    int pos = start;
+    int scalarEnd = pos + Math.min(ESCAPE_SCALAR_PROLOGUE, end - pos);
+    for (; pos < scalarEnd; pos++) {
+      char ch = text.charAt(pos);
       if (ch == c1 || ch == c2) {
-        return i;
+        return pos;
       }
+    }
+    return indexOfAsciiPairWindowed(text, c1, c2, pos, end);
+  }
+
+  private static int indexOfAsciiPairWindowed(String text, int c1, int c2, int pos, int end) {
+    int window = SMALL_SET_INITIAL_SEARCH_WINDOW;
+    while (pos < end) {
+      int windowEnd = pos + Math.min(window, end - pos);
+      int searchEnd = windowEnd;
+      int found = text.indexOf(c1, pos, searchEnd);
+      if (found >= 0) {
+        if (found == pos) {
+          return pos;
+        }
+        searchEnd = found;
+      }
+      int hit2 = text.indexOf(c2, pos, searchEnd);
+      if (hit2 >= 0) {
+        return hit2;
+      }
+      if (found >= 0) {
+        return found;
+      }
+      pos = windowEnd;
+      window = Math.min(SMALL_SET_SEARCH_WINDOW, window * 2);
     }
     return -1;
   }
 
   @Override
   public int indexOfAsciiPairOrNonAscii(int c1, int c2, int fromIndex, int limit) {
+    return indexOfAsciiPairOrNonAscii(text, c1, c2, fromIndex, limit);
+  }
+
+  static int indexOfAsciiPairOrNonAscii(String text, int c1, int c2, int fromIndex, int limit) {
+    int start = Math.max(0, fromIndex);
     int end = Math.min(limit, text.length());
-    for (int i = Math.max(0, fromIndex); i < end; i++) {
-      if (WorkCounterConfig.ENABLED) {
+    if (start >= end) {
+      return -1;
+    }
+    if (WorkCounterConfig.ENABLED) {
+      for (int i = start; i < end; i++) {
         WorkCounter.record();
+        char ch = text.charAt(i);
+        if (ch == c1 || ch == c2 || ch >= 0x80) {
+          return i;
+        }
       }
-      char ch = text.charAt(i);
+      return -1;
+    }
+    int pos = start;
+    int scalarEnd = pos + Math.min(ESCAPE_SCALAR_PROLOGUE, end - pos);
+    for (; pos < scalarEnd; pos++) {
+      char ch = text.charAt(pos);
       if (ch == c1 || ch == c2 || ch >= 0x80) {
-        return i;
+        return pos;
       }
+    }
+    return indexOfAsciiPairOrNonAsciiWindowed(text, c1, c2, pos, end);
+  }
+
+  private static int indexOfAsciiPairOrNonAsciiWindowed(
+      String text, int c1, int c2, int pos, int end) {
+    int window = SMALL_SET_INITIAL_SEARCH_WINDOW;
+    while (pos < end) {
+      int windowEnd = pos + Math.min(window, end - pos);
+      int searchEnd = windowEnd;
+      int found = text.indexOf(c1, pos, searchEnd);
+      if (found >= 0) {
+        if (found == pos) {
+          return pos;
+        }
+        searchEnd = found;
+      }
+      int hit2 = text.indexOf(c2, pos, searchEnd);
+      if (hit2 >= 0) {
+        if (hit2 == pos) {
+          return pos;
+        }
+        found = hit2;
+        searchEnd = hit2;
+      }
+      if (hasNonAscii(text, pos, searchEnd)) {
+        return findFirstNonAscii(text, pos, searchEnd);
+      }
+      if (found >= 0) {
+        return found;
+      }
+      pos = windowEnd;
+      window = Math.min(SMALL_SET_SEARCH_WINDOW, window * 2);
     }
     return -1;
   }
 
   @Override
   public int indexOfAsciiTriple(int c1, int c2, int c3, int fromIndex, int limit) {
+    return indexOfAsciiTriple(text, c1, c2, c3, fromIndex, limit);
+  }
+
+  static int indexOfAsciiTriple(String text, int c1, int c2, int c3, int fromIndex, int limit) {
+    int start = Math.max(0, fromIndex);
     int end = Math.min(limit, text.length());
-    for (int i = Math.max(0, fromIndex); i < end; i++) {
-      if (WorkCounterConfig.ENABLED) {
+    if (start >= end) {
+      return -1;
+    }
+    if (WorkCounterConfig.ENABLED) {
+      for (int i = start; i < end; i++) {
         WorkCounter.record();
+        char ch = text.charAt(i);
+        if (ch == c1 || ch == c2 || ch == c3) {
+          return i;
+        }
       }
-      char ch = text.charAt(i);
+      return -1;
+    }
+    int pos = start;
+    int scalarEnd = pos + Math.min(ESCAPE_SCALAR_PROLOGUE, end - pos);
+    for (; pos < scalarEnd; pos++) {
+      char ch = text.charAt(pos);
       if (ch == c1 || ch == c2 || ch == c3) {
-        return i;
+        return pos;
       }
+    }
+    return indexOfAsciiTripleWindowed(text, c1, c2, c3, pos, end);
+  }
+
+  private static int indexOfAsciiTripleWindowed(
+      String text, int c1, int c2, int c3, int pos, int end) {
+    int window = SMALL_SET_INITIAL_SEARCH_WINDOW;
+    while (pos < end) {
+      int windowEnd = pos + Math.min(window, end - pos);
+      int searchEnd = windowEnd;
+      int found = text.indexOf(c1, pos, searchEnd);
+      if (found >= 0) {
+        if (found == pos) {
+          return pos;
+        }
+        searchEnd = found;
+      }
+      int hit2 = text.indexOf(c2, pos, searchEnd);
+      if (hit2 >= 0) {
+        if (hit2 == pos) {
+          return pos;
+        }
+        found = hit2;
+        searchEnd = hit2;
+      }
+      int hit3 = text.indexOf(c3, pos, searchEnd);
+      if (hit3 >= 0) {
+        return hit3;
+      }
+      if (found >= 0) {
+        return found;
+      }
+      pos = windowEnd;
+      window = Math.min(SMALL_SET_SEARCH_WINDOW, window * 2);
     }
     return -1;
   }
 
   @Override
   public int indexOfAsciiTripleOrNonAscii(int c1, int c2, int c3, int fromIndex, int limit) {
+    return indexOfAsciiTripleOrNonAscii(text, c1, c2, c3, fromIndex, limit);
+  }
+
+  static int indexOfAsciiTripleOrNonAscii(
+      String text, int c1, int c2, int c3, int fromIndex, int limit) {
+    int start = Math.max(0, fromIndex);
     int end = Math.min(limit, text.length());
-    for (int i = Math.max(0, fromIndex); i < end; i++) {
-      if (WorkCounterConfig.ENABLED) {
+    if (start >= end) {
+      return -1;
+    }
+    if (WorkCounterConfig.ENABLED) {
+      for (int i = start; i < end; i++) {
         WorkCounter.record();
+        char ch = text.charAt(i);
+        if (ch == c1 || ch == c2 || ch == c3 || ch >= 0x80) {
+          return i;
+        }
       }
-      char ch = text.charAt(i);
+      return -1;
+    }
+    int pos = start;
+    int scalarEnd = pos + Math.min(ESCAPE_SCALAR_PROLOGUE, end - pos);
+    for (; pos < scalarEnd; pos++) {
+      char ch = text.charAt(pos);
       if (ch == c1 || ch == c2 || ch == c3 || ch >= 0x80) {
+        return pos;
+      }
+    }
+    return indexOfAsciiTripleOrNonAsciiWindowed(text, c1, c2, c3, pos, end);
+  }
+
+  private static int indexOfAsciiTripleOrNonAsciiWindowed(
+      String text, int c1, int c2, int c3, int pos, int end) {
+    int window = SMALL_SET_INITIAL_SEARCH_WINDOW;
+    while (pos < end) {
+      int windowEnd = pos + Math.min(window, end - pos);
+      int searchEnd = windowEnd;
+      int found = text.indexOf(c1, pos, searchEnd);
+      if (found >= 0) {
+        if (found == pos) {
+          return pos;
+        }
+        searchEnd = found;
+      }
+      int hit2 = text.indexOf(c2, pos, searchEnd);
+      if (hit2 >= 0) {
+        if (hit2 == pos) {
+          return pos;
+        }
+        found = hit2;
+        searchEnd = hit2;
+      }
+      int hit3 = text.indexOf(c3, pos, searchEnd);
+      if (hit3 >= 0) {
+        if (hit3 == pos) {
+          return pos;
+        }
+        found = hit3;
+        searchEnd = hit3;
+      }
+      if (hasNonAscii(text, pos, searchEnd)) {
+        return findFirstNonAscii(text, pos, searchEnd);
+      }
+      if (found >= 0) {
+        return found;
+      }
+      pos = windowEnd;
+      window = Math.min(SMALL_SET_SEARCH_WINDOW, window * 2);
+    }
+    return -1;
+  }
+
+  /**
+   * Checks whether {@code text[start..end)} contains any non-ASCII char using four independent
+   * bitwise OR accumulators so C2 can hoist coder/bounds checks and break the loop-carried
+   * dependency chain.
+   */
+  private static boolean hasNonAscii(String text, int start, int end) {
+    int or0 = 0;
+    int or1 = 0;
+    int or2 = 0;
+    int or3 = 0;
+    int i = start;
+    int limit = end - 3;
+    for (; i < limit; i += 4) {
+      or0 |= text.charAt(i);
+      or1 |= text.charAt(i + 1);
+      or2 |= text.charAt(i + 2);
+      or3 |= text.charAt(i + 3);
+    }
+    int or = or0 | or1 | or2 | or3;
+    for (; i < end; i++) {
+      or |= text.charAt(i);
+    }
+    return or >= 0x80;
+  }
+
+  private static int findFirstNonAscii(String text, int start, int end) {
+    for (int i = start; i < end; i++) {
+      if (text.charAt(i) >= 0x80) {
         return i;
       }
     }

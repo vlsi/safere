@@ -82,53 +82,47 @@ abstract class ByteSwarScan {
     return -1;
   }
 
-  static int indexOfByteOrNonAscii(byte[] bytes, int offset, int length, byte target, int start) {
-    return indexOfBytesOrNonAscii(bytes, offset, length, target, target, target, start, 1);
-  }
-
-  static int indexOfBytePairOrNonAscii(
-      byte[] bytes, int offset, int length, byte first, byte second, int start) {
-    return indexOfBytesOrNonAscii(bytes, offset, length, first, second, second, start, 2);
-  }
-
-  static int indexOfByteTripleOrNonAscii(
-      byte[] bytes, int offset, int length, byte first, byte second, byte third, int start) {
-    return indexOfBytesOrNonAscii(bytes, offset, length, first, second, third, start, 3);
-  }
-
-  private static int indexOfBytesOrNonAscii(
-      byte[] bytes,
-      int offset,
-      int length,
-      byte first,
-      byte second,
-      byte third,
-      int start,
-      int targetCount) {
+  static int indexOfNonAscii(byte[] bytes, int offset, int length, int start) {
     int position = start;
     int wordEnd = lastLoadStart(length, 0, Long.BYTES);
-    long repeatedFirst = (first & 0xFFL) * BYTE_ONES;
-    long repeatedSecond = (second & 0xFFL) * BYTE_ONES;
-    long repeatedThird = (third & 0xFFL) * BYTE_ONES;
+    while (position <= wordEnd) {
+      long highBits = (long) LONG_VIEW.get(bytes, offset + position) & BYTE_HIGH_BITS;
+      if (highBits != 0) {
+        if (LITTLE_ENDIAN) {
+          return position + (Long.numberOfTrailingZeros(highBits) >>> 3);
+        }
+        for (int index = 0; index < Long.BYTES; index++) {
+          if (bytes[offset + position + index] < 0) {
+            return position + index;
+          }
+        }
+      }
+      position += Long.BYTES;
+    }
+    while (position < length) {
+      if (bytes[offset + position] < 0) {
+        return position;
+      }
+      position++;
+    }
+    return -1;
+  }
+
+  static int indexOfByteOrNonAscii(byte[] bytes, int offset, int length, byte target, int start) {
+    int position = start;
+    int wordEnd = lastLoadStart(length, 0, Long.BYTES);
+    long repeatedTarget = (target & 0xFFL) * BYTE_ONES;
     while (position <= wordEnd) {
       long word = (long) LONG_VIEW.get(bytes, offset + position);
-      long firstDifference = word ^ repeatedFirst;
-      long candidates = (firstDifference - BYTE_ONES) & ~firstDifference;
-      if (targetCount >= 2) {
-        long secondDifference = word ^ repeatedSecond;
-        candidates |= (secondDifference - BYTE_ONES) & ~secondDifference;
-      }
-      if (targetCount == 3) {
-        long thirdDifference = word ^ repeatedThird;
-        candidates |= (thirdDifference - BYTE_ONES) & ~thirdDifference;
-      }
-      if (((candidates | word) & BYTE_HIGH_BITS) != 0) {
+      long diff = word ^ repeatedTarget;
+      long hits = (((diff - BYTE_ONES) & ~diff) | word) & BYTE_HIGH_BITS;
+      if (hits != 0) {
+        if (LITTLE_ENDIAN) {
+          return position + (Long.numberOfTrailingZeros(hits) >>> 3);
+        }
         for (int index = 0; index < Long.BYTES; index++) {
           byte value = bytes[offset + position + index];
-          if (value < 0
-              || value == first
-              || (targetCount >= 2 && value == second)
-              || (targetCount == 3 && value == third)) {
+          if (value < 0 || value == target) {
             return position + index;
           }
         }
@@ -137,10 +131,85 @@ abstract class ByteSwarScan {
     }
     while (position < length) {
       byte value = bytes[offset + position];
-      if (value < 0
-          || value == first
-          || (targetCount >= 2 && value == second)
-          || (targetCount == 3 && value == third)) {
+      if (value < 0 || value == target) {
+        return position;
+      }
+      position++;
+    }
+    return -1;
+  }
+
+  static int indexOfBytePairOrNonAscii(
+      byte[] bytes, int offset, int length, byte first, byte second, int start) {
+    int position = start;
+    int wordEnd = lastLoadStart(length, 0, Long.BYTES);
+    long repeatedFirst = (first & 0xFFL) * BYTE_ONES;
+    long repeatedSecond = (second & 0xFFL) * BYTE_ONES;
+    while (position <= wordEnd) {
+      long word = (long) LONG_VIEW.get(bytes, offset + position);
+      long firstDiff = word ^ repeatedFirst;
+      long secondDiff = word ^ repeatedSecond;
+      long hits =
+          ((((firstDiff - BYTE_ONES) & ~firstDiff) | ((secondDiff - BYTE_ONES) & ~secondDiff))
+                  | word)
+              & BYTE_HIGH_BITS;
+      if (hits != 0) {
+        if (LITTLE_ENDIAN) {
+          return position + (Long.numberOfTrailingZeros(hits) >>> 3);
+        }
+        for (int index = 0; index < Long.BYTES; index++) {
+          byte value = bytes[offset + position + index];
+          if (value < 0 || value == first || value == second) {
+            return position + index;
+          }
+        }
+      }
+      position += Long.BYTES;
+    }
+    while (position < length) {
+      byte value = bytes[offset + position];
+      if (value < 0 || value == first || value == second) {
+        return position;
+      }
+      position++;
+    }
+    return -1;
+  }
+
+  static int indexOfByteTripleOrNonAscii(
+      byte[] bytes, int offset, int length, byte first, byte second, byte third, int start) {
+    int position = start;
+    int wordEnd = lastLoadStart(length, 0, Long.BYTES);
+    long repeatedFirst = (first & 0xFFL) * BYTE_ONES;
+    long repeatedSecond = (second & 0xFFL) * BYTE_ONES;
+    long repeatedThird = (third & 0xFFL) * BYTE_ONES;
+    while (position <= wordEnd) {
+      long word = (long) LONG_VIEW.get(bytes, offset + position);
+      long firstDiff = word ^ repeatedFirst;
+      long secondDiff = word ^ repeatedSecond;
+      long thirdDiff = word ^ repeatedThird;
+      long hits =
+          ((((firstDiff - BYTE_ONES) & ~firstDiff)
+                      | ((secondDiff - BYTE_ONES) & ~secondDiff)
+                      | ((thirdDiff - BYTE_ONES) & ~thirdDiff))
+                  | word)
+              & BYTE_HIGH_BITS;
+      if (hits != 0) {
+        if (LITTLE_ENDIAN) {
+          return position + (Long.numberOfTrailingZeros(hits) >>> 3);
+        }
+        for (int index = 0; index < Long.BYTES; index++) {
+          byte value = bytes[offset + position + index];
+          if (value < 0 || value == first || value == second || value == third) {
+            return position + index;
+          }
+        }
+      }
+      position += Long.BYTES;
+    }
+    while (position < length) {
+      byte value = bytes[offset + position];
+      if (value < 0 || value == first || value == second || value == third) {
         return position;
       }
       position++;

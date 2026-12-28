@@ -8,6 +8,7 @@ package org.safere;
 import static jdk.incubator.vector.VectorOperators.EQ;
 import static jdk.incubator.vector.VectorOperators.GE;
 import static jdk.incubator.vector.VectorOperators.LE;
+import static jdk.incubator.vector.VectorOperators.LT;
 import static org.safere.ByteScanBounds.lastLoadStart;
 import static org.safere.ByteScanBounds.lastMatchStart;
 
@@ -61,6 +62,65 @@ final class ByteVectorScan {
     return -1;
   }
 
+  static int indexOfNonAscii(byte[] bytes, int offset, int length, int start) {
+    int position = Math.max(0, start);
+    if (position >= length) {
+      return -1;
+    }
+    int prologueEnd = position + Math.min(Long.BYTES, length - position);
+    for (; position < prologueEnd; position++) {
+      if (bytes[offset + position] < 0) {
+        return position;
+      }
+    }
+    int limit = position + SPECIES.loopBound(length - position);
+    ByteVector zero = ByteVector.zero(SPECIES);
+    for (; position < limit; position += SPECIES.length()) {
+      ByteVector values = ByteVector.fromArray(SPECIES, bytes, offset + position);
+      VectorMask<Byte> matches = values.compare(LT, zero);
+      if (matches.anyTrue()) {
+        return position + matches.firstTrue();
+      }
+    }
+    for (; position < length; position++) {
+      if (bytes[offset + position] < 0) {
+        return position;
+      }
+    }
+    return -1;
+  }
+
+  static int indexOfByteOrNonAscii(byte[] bytes, int offset, int length, byte target, int start) {
+    int position = Math.max(0, start);
+    if (position >= length) {
+      return -1;
+    }
+    int prologueEnd = position + Math.min(Long.BYTES, length - position);
+    for (; position < prologueEnd; position++) {
+      byte val = bytes[offset + position];
+      if (val < 0 || val == target) {
+        return position;
+      }
+    }
+    int limit = position + SPECIES.loopBound(length - position);
+    ByteVector targetVec = ByteVector.broadcast(SPECIES, target);
+    ByteVector zero = ByteVector.zero(SPECIES);
+    for (; position < limit; position += SPECIES.length()) {
+      ByteVector values = ByteVector.fromArray(SPECIES, bytes, offset + position);
+      VectorMask<Byte> matches = values.compare(EQ, targetVec).or(values.compare(LT, zero));
+      if (matches.anyTrue()) {
+        return position + matches.firstTrue();
+      }
+    }
+    for (; position < length; position++) {
+      byte val = bytes[offset + position];
+      if (val < 0 || val == target) {
+        return position;
+      }
+    }
+    return -1;
+  }
+
   static int indexOfBytePair(byte[] bytes, int offset, int length, byte b0, byte b1, int start) {
     int position = Math.max(0, start);
     int limit = position + SPECIES.loopBound(length - position);
@@ -76,6 +136,40 @@ final class ByteVectorScan {
     for (; position < length; position++) {
       byte val = bytes[offset + position];
       if (val == b0 || val == b1) {
+        return position;
+      }
+    }
+    return -1;
+  }
+
+  static int indexOfBytePairOrNonAscii(
+      byte[] bytes, int offset, int length, byte b0, byte b1, int start) {
+    int position = Math.max(0, start);
+    if (position >= length) {
+      return -1;
+    }
+    int prologueEnd = position + Math.min(Long.BYTES, length - position);
+    for (; position < prologueEnd; position++) {
+      byte val = bytes[offset + position];
+      if (val < 0 || val == b0 || val == b1) {
+        return position;
+      }
+    }
+    int limit = position + SPECIES.loopBound(length - position);
+    ByteVector v0 = ByteVector.broadcast(SPECIES, b0);
+    ByteVector v1 = ByteVector.broadcast(SPECIES, b1);
+    ByteVector zero = ByteVector.zero(SPECIES);
+    for (; position < limit; position += SPECIES.length()) {
+      ByteVector values = ByteVector.fromArray(SPECIES, bytes, offset + position);
+      VectorMask<Byte> matches =
+          values.compare(EQ, v0).or(values.compare(EQ, v1)).or(values.compare(LT, zero));
+      if (matches.anyTrue()) {
+        return position + matches.firstTrue();
+      }
+    }
+    for (; position < length; position++) {
+      byte val = bytes[offset + position];
+      if (val < 0 || val == b0 || val == b1) {
         return position;
       }
     }
@@ -100,6 +194,45 @@ final class ByteVectorScan {
     for (; position < length; position++) {
       byte val = bytes[offset + position];
       if (val == b0 || val == b1 || val == b2) {
+        return position;
+      }
+    }
+    return -1;
+  }
+
+  static int indexOfByteTripleOrNonAscii(
+      byte[] bytes, int offset, int length, byte b0, byte b1, byte b2, int start) {
+    int position = Math.max(0, start);
+    if (position >= length) {
+      return -1;
+    }
+    int prologueEnd = position + Math.min(Long.BYTES, length - position);
+    for (; position < prologueEnd; position++) {
+      byte val = bytes[offset + position];
+      if (val < 0 || val == b0 || val == b1 || val == b2) {
+        return position;
+      }
+    }
+    int limit = position + SPECIES.loopBound(length - position);
+    ByteVector v0 = ByteVector.broadcast(SPECIES, b0);
+    ByteVector v1 = ByteVector.broadcast(SPECIES, b1);
+    ByteVector v2 = ByteVector.broadcast(SPECIES, b2);
+    ByteVector zero = ByteVector.zero(SPECIES);
+    for (; position < limit; position += SPECIES.length()) {
+      ByteVector values = ByteVector.fromArray(SPECIES, bytes, offset + position);
+      VectorMask<Byte> matches =
+          values
+              .compare(EQ, v0)
+              .or(values.compare(EQ, v1))
+              .or(values.compare(EQ, v2))
+              .or(values.compare(LT, zero));
+      if (matches.anyTrue()) {
+        return position + matches.firstTrue();
+      }
+    }
+    for (; position < length; position++) {
+      byte val = bytes[offset + position];
+      if (val < 0 || val == b0 || val == b1 || val == b2) {
         return position;
       }
     }

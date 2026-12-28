@@ -31,6 +31,21 @@ import java.util.Objects;
  */
 final class Simplifier {
 
+  /**
+   * Sentinel passed as {@code parentArg} in {@link CoalesceWalker} and {@link SimplifyWalker} while
+   * traversing children of a {@link RegexpOp#CONCAT} (including through {@link
+   * RegexpOp#NON_CAPTURE} wrappers), so only the topmost {@code CONCAT} in a nested cluster
+   * flattens it in a single O(N) iterative pass.
+   */
+  private static final Regexp IN_CONCAT = Regexp.emptyMatch(ParseFlags.NONE);
+
+  /**
+   * Maximum flattened sub-expression count produced inside {@link SimplifyWalker}. Bounded so
+   * shared repeat copies created by {@link #simplifyRepeat} are never expanded into a huge flat
+   * list before {@link Compiler} can enforce its instruction budget.
+   */
+  private static final int MAX_SIMPLIFY_FLATTEN_SUBS = 4096;
+
   private Simplifier() {}
 
   /** Returns a simplified copy of the given regexp. */
@@ -208,9 +223,24 @@ final class Simplifier {
     }
 
     @Override
+    protected Regexp preVisit(Regexp re, Regexp parentArg, boolean[] stop) {
+      if (re.op == RegexpOp.CONCAT) {
+        return IN_CONCAT;
+      }
+      if (re.op == RegexpOp.NON_CAPTURE) {
+        return parentArg;
+      }
+      return null;
+    }
+
+    @Override
     protected Regexp postVisit(Regexp re, Regexp parentArg, Regexp preArg, List<Regexp> childArgs) {
       if (childArgs.isEmpty()) {
         return re;
+      }
+
+      if (re.op == RegexpOp.NON_CAPTURE) {
+        return childArgs.getFirst();
       }
 
       Regexp repeatedAtom = coalesceGreedyAtomRepeat(re, childArgs.getFirst());
@@ -226,43 +256,98 @@ final class Simplifier {
         return copyWithNewSubs(re, childArgs);
       }
 
+      if (parentArg == IN_CONCAT) {
+        return childArgsChanged(re, childArgs) ? Regexp.concat(childArgs, re.flags) : re;
+      }
+
+      List<Regexp> flattenedSubs = flattenConcatSubs(childArgs, Integer.MAX_VALUE);
+      boolean flattened = flattenedSubs != null;
+      List<Regexp> flatSubs = flattened ? flattenedSubs : childArgs;
+
       // CONCAT: check if any adjacent pair can coalesce.
       boolean canCoalesce = false;
-      for (int i = 0; i + 1 < childArgs.size(); i++) {
-        if (canCoalesce(childArgs.get(i), childArgs.get(i + 1))) {
+      for (int i = 0; i + 1 < flatSubs.size(); i++) {
+        if (canCoalesce(flatSubs.get(i), flatSubs.get(i + 1))) {
           canCoalesce = true;
           break;
         }
       }
 
       if (!canCoalesce) {
-        if (!childArgsChanged(re, childArgs)) {
+        if (flatSubs.isEmpty()) {
+          return Regexp.emptyMatch(re.flags);
+        }
+        if (flatSubs.size() == 1) {
+          return flatSubs.getFirst();
+        }
+        if (!flattened && !childArgsChanged(re, childArgs)) {
           return re;
         }
-        return Regexp.concat(childArgs, re.flags);
+        return Regexp.concat(flatSubs, re.flags);
       }
 
-      // Do the coalescing in-place on childArgs.
-      for (int i = 0; i + 1 < childArgs.size(); i++) {
-        if (canCoalesce(childArgs.get(i), childArgs.get(i + 1))) {
-          CoalescePair pair = doCoalesce(childArgs.get(i), childArgs.get(i + 1));
-          childArgs.set(i, pair.first);
-          childArgs.set(i + 1, pair.second);
+      // Do the coalescing in-place on flatSubs.
+      for (int i = 0; i + 1 < flatSubs.size(); i++) {
+        if (canCoalesce(flatSubs.get(i), flatSubs.get(i + 1))) {
+          CoalescePair pair = doCoalesce(flatSubs.get(i), flatSubs.get(i + 1));
+          flatSubs.set(i, pair.first);
+          flatSubs.set(i + 1, pair.second);
         }
       }
 
       // Build new CONCAT without the empty matches left by coalescing.
-      List<Regexp> newSubs = new ArrayList<>(childArgs.size());
-      for (int i = 0; i < childArgs.size(); i++) {
-        if (childArgs.get(i).op != RegexpOp.EMPTY_MATCH) {
-          newSubs.add(childArgs.get(i));
+      List<Regexp> newSubs = new ArrayList<>(flatSubs.size());
+      for (int i = 0; i < flatSubs.size(); i++) {
+        if (flatSubs.get(i).op != RegexpOp.EMPTY_MATCH) {
+          newSubs.add(flatSubs.get(i));
         }
+      }
+      if (newSubs.isEmpty()) {
+        return Regexp.emptyMatch(re.flags);
       }
       if (newSubs.size() == 1) {
         return newSubs.getFirst();
       }
       return Regexp.concat(newSubs, re.flags);
     }
+  }
+
+  /**
+   * Flattens nested {@link RegexpOp#CONCAT} children and drops {@link RegexpOp#EMPTY_MATCH}
+   * elements iteratively using an explicit stack. Returns {@code null} when no child needs
+   * flattening or removal, or when the flattened result would exceed {@code maxSubs}.
+   */
+  private static List<Regexp> flattenConcatSubs(List<Regexp> childArgs, int maxSubs) {
+    boolean needsFlatten = false;
+    for (int i = 0; i < childArgs.size(); i++) {
+      RegexpOp op = childArgs.get(i).op;
+      if (op == RegexpOp.CONCAT || op == RegexpOp.EMPTY_MATCH) {
+        needsFlatten = true;
+        break;
+      }
+    }
+    if (!needsFlatten || childArgs.size() > maxSubs) {
+      return null;
+    }
+    List<Regexp> flat = new ArrayList<>(childArgs.size());
+    ArrayDeque<Regexp> stack = new ArrayDeque<>(childArgs.size());
+    for (int i = childArgs.size() - 1; i >= 0; i--) {
+      stack.push(childArgs.get(i));
+    }
+    while (!stack.isEmpty()) {
+      Regexp node = stack.pop();
+      if (node.op == RegexpOp.CONCAT) {
+        if ((long) flat.size() + stack.size() + node.subs.size() > maxSubs) {
+          return null;
+        }
+        for (int i = node.subs.size() - 1; i >= 0; i--) {
+          stack.push(node.subs.get(i));
+        }
+      } else if (node.op != RegexpOp.EMPTY_MATCH) {
+        flat.add(node);
+      }
+    }
+    return flat;
   }
 
   /**
@@ -507,6 +592,12 @@ final class Simplifier {
         stop[0] = true;
         return re;
       }
+      if (re.op == RegexpOp.CONCAT) {
+        return IN_CONCAT;
+      }
+      if (re.op == RegexpOp.NON_CAPTURE) {
+        return parentArg;
+      }
       return null;
     }
 
@@ -533,16 +624,64 @@ final class Simplifier {
           return re;
 
         case CONCAT:
+          {
+            if (parentArg == IN_CONCAT) {
+              return childArgsChanged(re, childArgs) ? Regexp.concat(childArgs, re.flags) : re;
+            }
+            List<Regexp> flattenedSubs = flattenConcatSubs(childArgs, MAX_SIMPLIFY_FLATTEN_SUBS);
+            boolean flattened = flattenedSubs != null;
+            List<Regexp> flatSubs = flattened ? flattenedSubs : childArgs;
+            boolean coalesced = false;
+            for (int i = 0; i + 1 < flatSubs.size(); i++) {
+              if (canCoalesce(flatSubs.get(i), flatSubs.get(i + 1))) {
+                coalesced = true;
+                break;
+              }
+            }
+            if (coalesced) {
+              for (int i = 0; i + 1 < flatSubs.size(); i++) {
+                if (canCoalesce(flatSubs.get(i), flatSubs.get(i + 1))) {
+                  CoalescePair pair = doCoalesce(flatSubs.get(i), flatSubs.get(i + 1));
+                  flatSubs.set(i, pair.first);
+                  flatSubs.set(i + 1, pair.second);
+                }
+              }
+              List<Regexp> simplified = new ArrayList<>(flatSubs.size());
+              for (int i = 0; i < flatSubs.size(); i++) {
+                Regexp sub = flatSubs.get(i);
+                if (sub.op == RegexpOp.EMPTY_MATCH) {
+                  continue;
+                }
+                if (sub.op == RegexpOp.REPEAT) {
+                  sub = simplifyRepeat(sub.sub(), sub.min, sub.max, sub.flags);
+                }
+                if (sub.op == RegexpOp.CONCAT
+                    && (long) simplified.size() + sub.subs.size() <= MAX_SIMPLIFY_FLATTEN_SUBS) {
+                  simplified.addAll(sub.subs);
+                } else if (sub.op != RegexpOp.EMPTY_MATCH) {
+                  simplified.add(sub);
+                }
+              }
+              flatSubs = simplified;
+            }
+            if (flatSubs.isEmpty()) {
+              return Regexp.emptyMatch(re.flags);
+            }
+            if (flatSubs.size() == 1) {
+              return flatSubs.getFirst();
+            }
+            if (!flattened && !coalesced && !childArgsChanged(re, childArgs)) {
+              return re;
+            }
+            return Regexp.concat(flatSubs, re.flags);
+          }
+
         case ALTERNATE:
           {
             if (!childArgsChanged(re, childArgs)) {
               return re;
             }
-            if (re.op == RegexpOp.CONCAT) {
-              return Regexp.concat(childArgs, re.flags);
-            } else {
-              return Regexp.alternate(childArgs, re.flags);
-            }
+            return Regexp.alternate(childArgs, re.flags);
           }
 
         case NON_CAPTURE:
@@ -684,6 +823,13 @@ final class Simplifier {
         case HAVE_MATCH:
           break;
         case CONCAT:
+          // CoalesceWalker already flattened source-level CONCATs and removed EMPTY_MATCH
+          // siblings; any nested CONCAT introduced by simplifyRepeat over the flattening cap is
+          // intentionally left nested so shared repeat copies are not expanded.
+          for (Regexp sub : node.subs) {
+            stack.push(sub);
+          }
+          break;
         case ALTERNATE:
           for (Regexp sub : node.subs) {
             stack.push(sub);
@@ -800,6 +946,11 @@ final class Simplifier {
       }
       if (nre == null) {
         nre = suf;
+      } else if (nre.op == RegexpOp.CONCAT) {
+        List<Regexp> subs = new ArrayList<>(nre.subs.size() + 1);
+        subs.addAll(nre.subs);
+        subs.add(suf);
+        nre = Regexp.concat(subs, flags);
       } else {
         nre = Regexp.concat(List.of(nre, suf), flags);
       }

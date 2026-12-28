@@ -52,6 +52,9 @@ final class Dfa {
   private record CachedReverseScan(
       int pos, int stateOffset, int matchStart, boolean ambiguous, boolean prefixProved) {}
 
+  /** Acceleration descriptor for a self-looping DFA state. */
+  private record Acceleration(StateAccelerator accelerator, boolean skipsNonAscii) {}
+
   /** Result of a multi-match DFA search. */
   // TODO(#98): Replace int[] with Guava ImmutableIntArray to get proper value semantics.
   @SuppressWarnings("ArrayRecordComponent")
@@ -156,6 +159,7 @@ final class Dfa {
     final int flags;
     final boolean isHighestPriorityMatch;
     final StateAccelerator accelerator;
+    final boolean accelSkipsNonAscii;
     // Only forward unanchored starts may use start-position acceleration.
     boolean isStartState;
 
@@ -174,13 +178,15 @@ final class Dfa {
         int[] wordBoundaryMatchIds,
         int numClasses,
         boolean isHighestPriorityMatch,
-        StateAccelerator accelerator) {
+        StateAccelerator accelerator,
+        boolean accelSkipsNonAscii) {
       this.id = id;
       this.insts = insts;
       this.flags = flags;
       this.wordBoundaryMatchIds = wordBoundaryMatchIds;
       this.isHighestPriorityMatch = isHighestPriorityMatch;
       this.accelerator = accelerator;
+      this.accelSkipsNonAscii = accelSkipsNonAscii;
       this.next = new State[numClasses];
     }
 
@@ -361,6 +367,14 @@ final class Dfa {
   private int progressAnchor;
 
   private int nativeScanUnits;
+  private static final int STATE_ACCEL_INITIAL_BACKOFF = 64;
+  private static final int STATE_ACCEL_COOLDOWN_RESUME = 256;
+  private static final int STATE_ACCEL_MAX_BACKOFF = 4096;
+
+  private int stateAccelResumePos;
+  private int stateAccelShortSkips;
+  private int stateAccelCooldown;
+  private int stateAccelBackoffWindow = STATE_ACCEL_INITIAL_BACKOFF;
 
   /** Whether a search has established {@link #progressAnchor}. */
   private boolean hasProgressAnchor;
@@ -435,6 +449,7 @@ final class Dfa {
   private State[] statesById;
   private boolean[] isAcceleratedState;
   private boolean hasStateAccelerators;
+  private boolean hasNonStartStateAccelerators;
 
   /** Whether this cache generation contains any universal-prefix proof. */
   private boolean hasUniversalPrefixStates;
@@ -651,7 +666,8 @@ final class Dfa {
     int maxRows = cacheRowLimit(0);
     int rows =
         maxRows < 2 ? 0 : Math.min(maxRows, Math.max(2, INITIAL_TRANSITION_CELLS / numClasses));
-    this.deadState = new State(0, EMPTY_INSTS, 0, null, rows == 0 ? 0 : numClasses, false, null);
+    this.deadState =
+        new State(0, EMPTY_INSTS, 0, null, rows == 0 ? 0 : numClasses, false, null, false);
     this.nextStateId = 1;
     this.transitions = new int[rows * numClasses];
     this.statesById = new State[rows];
@@ -1203,7 +1219,7 @@ final class Dfa {
     boolean isHighestPriorityMatch =
         (anyMatch && (flags & FLAG_MATCH) != 0)
             || (insts.length > 0 && prog.opCode(insts[0]) == InstOp.OP_MATCH);
-    StateAccelerator accelerator = analyzeStateAcceleration(insts, flags, isHighestPriorityMatch);
+    Acceleration acceleration = analyzeStateAcceleration(insts, flags, isHighestPriorityMatch);
     if (acceptsAnyRemainingPrefix(insts, flags)) {
       flags |= FLAG_UNIVERSAL_PREFIX;
       hasUniversalPrefixStates = true;
@@ -1216,7 +1232,8 @@ final class Dfa {
             wordBoundaryMatchIds,
             numClasses,
             isHighestPriorityMatch,
-            accelerator);
+            acceleration != null ? acceleration.accelerator() : null,
+            acceleration != null && acceleration.skipsNonAscii());
     addStateToFlatArrays(s);
     cache.put(key, s);
     cachedStateBytes = stateBytes;
@@ -1581,6 +1598,10 @@ final class Dfa {
     cachedStateBytes = stateRowBytes;
     hasUniversalPrefixStates = false;
     hasStateAccelerators = false;
+    hasNonStartStateAccelerators = false;
+    stateAccelShortSkips = 0;
+    stateAccelCooldown = 0;
+    stateAccelBackoffWindow = STATE_ACCEL_INITIAL_BACKOFF;
     if (WorkCounterConfig.ENABLED) {
       WorkCounter.recordDfaReset((long) nextStateId * numClasses);
     }
@@ -1622,9 +1643,14 @@ final class Dfa {
    */
   private State recreateAfterReset(State s) {
     State recreated = getOrCreate(s.insts, s.flags, s.wordBoundaryMatchIds);
-    if (recreated != null && s.isStartState) {
-      recreated.isStartState = true;
-      isAcceleratedState[recreated.id] = true;
+    if (recreated != null) {
+      if (s.isStartState) {
+        recreated.isStartState = true;
+        isAcceleratedState[recreated.id] = true;
+      }
+      if (recreated.accelerator != null && (!recreated.isStartState || recreated.isMatch())) {
+        hasNonStartStateAccelerators = true;
+      }
     }
     return recreated;
   }
@@ -1710,30 +1736,37 @@ final class Dfa {
   }
 
   @ColdPath("Runs once per new state.")
-  private StateAccelerator analyzeStateAcceleration(
+  private Acceleration analyzeStateAcceleration(
       int[] insts, int flags, boolean isHighestPriorityMatch) {
-    if (isHighestPriorityMatch || insts.length == 0 || (flags & FLAG_MATCH) != 0) {
+    if (prog.reversed()
+        || collectAllMatches
+        || hasGraphemeSemantics
+        || isHighestPriorityMatch
+        || insts.length == 0) {
+      return null;
+    }
+    if ((flags
+            & (FLAG_MATCH_BEFORE
+                | FLAG_MATCH_AFTER_DEFERRED
+                | FLAG_MATCH_BEFORE_SHADOWED
+                | FLAG_CRLF_CONTEXT
+                | stateEmptyFlagsMask))
+        != 0) {
       return null;
     }
     for (int id : insts) {
-      int op = prog.opCode(id);
-      if (op == InstOp.OP_EMPTY_WIDTH || op == InstOp.OP_MATCH) {
+      if (prog.opCode(id) == InstOp.OP_EMPTY_WIDTH) {
         return null;
       }
     }
 
+    int unanchoredStart = prog.anchorStart() ? 0 : prog.startUnanchored();
     int escapeCount = 0;
     int[] escapes = new int[3];
     int[] seeds = new int[insts.length];
 
     for (int ch = 0; ch < 128; ch++) {
-      int seedCount = 0;
-      for (int id : insts) {
-        if (instMatches(id, ch)) {
-          seeds[seedCount++] = prog.out(id);
-        }
-      }
-      if (seedCount == 0 || !Arrays.equals(expand(seeds, seedCount, 0), insts)) {
+      if (!isSelfLoopChar(insts, seeds, ch, unanchoredStart)) {
         if (escapeCount < 3) {
           escapes[escapeCount] = ch;
         }
@@ -1744,31 +1777,59 @@ final class Dfa {
       }
     }
 
-    // The scanner skips directly to an ASCII escape and therefore also skips over non-ASCII code
-    // points. Prove that every non-ASCII equivalence class remains in this state before enabling
-    // the accelerator. The DFA boundaries make one representative per interval sufficient.
+    // Prove whether every non-ASCII equivalence class remains in this state. When any non-ASCII
+    // class escapes (e.g. non-DOTALL `.`, which excludes \u0085, \u2028, \u2029), still enable
+    // acceleration with skipsNonAscii=false so the scanner stops at non-ASCII input.
+    boolean skipsNonAscii = true;
     for (int i = 0; i + 1 < boundaries.length; i++) {
       int ch = Math.max(128, boundaries[i]);
       if (ch >= boundaries[i + 1]) {
         continue;
       }
-      int seedCount = 0;
-      for (int id : insts) {
-        if (instMatches(id, ch)) {
-          seeds[seedCount++] = prog.out(id);
-        }
-      }
-      if (seedCount == 0 || !Arrays.equals(expand(seeds, seedCount, 0), insts)) {
-        return null;
+      if (!isSelfLoopChar(insts, seeds, ch, unanchoredStart)) {
+        skipsNonAscii = false;
+        break;
       }
     }
 
-    return switch (escapeCount) {
-      case 1 -> new StateAccelerator.SingleAsciiEscape(escapes[0]);
-      case 2 -> new StateAccelerator.AsciiPairEscape(escapes[0], escapes[1]);
-      case 3 -> new StateAccelerator.AsciiTripleEscape(escapes[0], escapes[1], escapes[2]);
-      default -> null;
-    };
+    StateAccelerator accelerator =
+        switch (escapeCount) {
+          case 0 -> StateAccelerator.NoAsciiEscape.INSTANCE;
+          case 1 -> new StateAccelerator.SingleAsciiEscape(escapes[0]);
+          case 2 -> new StateAccelerator.AsciiPairEscape(escapes[0], escapes[1]);
+          case 3 -> new StateAccelerator.AsciiTripleEscape(escapes[0], escapes[1], escapes[2]);
+          default -> null;
+        };
+    return accelerator == null ? null : new Acceleration(accelerator, skipsNonAscii);
+  }
+
+  /**
+   * Returns whether consuming {@code ch} from {@code insts} yields the exact same instruction set.
+   *
+   * <p>Ignoring {@code FLAG_LAST_WORD} and {@code FLAG_LAST_UNICODE_WORD} here is safe because
+   * {@link #analyzeStateAcceleration} rejects any state containing {@code OP_EMPTY_WIDTH} (and any
+   * state with non-zero {@code stateEmptyFlagsMask} bits). As a result, {@code computeNext} never
+   * reads word-context flags when leaving this state on an escape character or at end-of-text, and
+   * the escape transition itself recomputes word-context flags for the successor from the escape
+   * code point.
+   */
+  private boolean isSelfLoopChar(int[] insts, int[] seeds, int ch, int unanchoredStart) {
+    int seedCount = 0;
+    boolean hasUnanchoredLoop = false;
+    for (int id : insts) {
+      if (instMatches(id, ch)) {
+        int out = prog.out(id);
+        if (unanchoredStart != 0 && out == unanchoredStart) {
+          hasUnanchoredLoop = true;
+        } else {
+          seeds[seedCount++] = out;
+        }
+      }
+    }
+    if (hasUnanchoredLoop) {
+      seeds[seedCount++] = unanchoredStart;
+    }
+    return seedCount != 0 && Arrays.equals(expand(seeds, seedCount, 0), insts);
   }
 
   /** Returns whether this DFA was constructed with start-position acceleration enabled. */
@@ -1797,7 +1858,7 @@ final class Dfa {
     if (policy != null) {
       return policy;
     }
-    if (startState != null && startState.accelerator != null) {
+    if (startState != null && startState.accelerator != null && !startState.isMatch()) {
       return startState.accelerator.policy();
     }
     return null;
@@ -1986,6 +2047,9 @@ final class Dfa {
       if (!anchored && !reverseContext) {
         s.isStartState = true;
         isAcceleratedState[s.id] = true;
+      }
+      if (s.accelerator != null && (s.isMatch() || !s.isStartState)) {
+        hasNonStartStateAccelerators = true;
       }
       startStateContextKeys[cacheIndex] = cacheKey;
       startStateByContext[cacheIndex] = s;
@@ -2358,7 +2422,11 @@ final class Dfa {
     if (isUnicodeWord) {
       flags |= FLAG_LAST_UNICODE_WORD;
     }
-    return getOrCreate(nextInsts, flags, deferredMatchIds);
+    State ns = getOrCreate(nextInsts, flags, deferredMatchIds);
+    if (ns != null && ns.accelerator != null && (!ns.isStartState || ns.isMatch())) {
+      hasNonStartStateAccelerators = true;
+    }
+    return ns;
   }
 
   // ---------------------------------------------------------------------------
@@ -2485,10 +2553,115 @@ final class Dfa {
     return nativeScanUnits;
   }
 
-  private int findStateEscape(StateAccelerator accelerator, InputScanner text, int pos, int end) {
-    int escape = StateAccelerator.findNextEscape(accelerator, text, pos, end);
+  int stateAccelCooldownForTesting() {
+    return stateAccelCooldown;
+  }
+
+  private boolean shouldBreakOnAcceleratedState(
+      int pos, int accelerationResumePos, boolean anchored) {
+    return innerProbeState == INNER_PROBE_READY
+        || pos >= accelerationResumePos
+        || (hasActiveStateAccelerators(anchored) && pos >= stateAccelResumePos);
+  }
+
+  private boolean hasActiveStateAccelerators(boolean anchored) {
+    return hasNonStartStateAccelerators || (anchored && hasStateAccelerators);
+  }
+
+  private void resetStateAcceleration(int startPos) {
+    if (stateAccelCooldown > 0) {
+      stateAccelCooldown--;
+      stateAccelResumePos = addSaturated(startPos, STATE_ACCEL_COOLDOWN_RESUME);
+      stateAccelBackoffWindow = STATE_ACCEL_COOLDOWN_RESUME;
+    } else {
+      stateAccelResumePos = 0;
+      stateAccelBackoffWindow = STATE_ACCEL_INITIAL_BACKOFF;
+    }
+  }
+
+  private int tryStateAcceleration(
+      State s, InputScanner text, int pos, int stateSkipLimit, boolean anchored) {
+    if ((s.isStartState && !anchored && !s.isMatch())
+        || pos < stateAccelResumePos
+        || stateSkipLimit - pos < 16) {
+      return pos;
+    }
+    int escape = findStateEscape(s, text, pos, stateSkipLimit);
+    if (escape < 0) {
+      resetStateAccelBackoff();
+      return ~stateSkipLimit;
+    }
+    if (escape > pos) {
+      if (escape - pos < 16) {
+        recordShortStateSkip(escape);
+      } else {
+        resetStateAccelBackoff();
+      }
+      return escape;
+    }
+    recordShortStateSkip(pos);
+    return pos;
+  }
+
+  private void resetStateAccelBackoff() {
+    stateAccelShortSkips = 0;
+    stateAccelCooldown = 0;
+    stateAccelBackoffWindow = STATE_ACCEL_INITIAL_BACKOFF;
+  }
+
+  private void recordShortStateSkip(int pos) {
+    int window = stateAccelBackoffWindow;
+    stateAccelResumePos = addSaturated(pos, window);
+    stateAccelBackoffWindow = Math.min(STATE_ACCEL_MAX_BACKOFF, window << 1);
+    if (++stateAccelShortSkips >= 4) {
+      stateAccelCooldown = 256;
+      stateAccelShortSkips = 0;
+    }
+  }
+
+  private static int addSaturated(int pos, int delta) {
+    return pos > Integer.MAX_VALUE - delta ? Integer.MAX_VALUE : pos + delta;
+  }
+
+  private static boolean acceptsMatchAt(
+      State s, int pos, boolean needEndMatch, int textLen, int trailingTermStart) {
+    return s.isMatch()
+        && (!needEndMatch || isRequiredEndMatch(pos, needEndMatch, textLen, trailingTermStart));
+  }
+
+  private int resumeLimit(int pos, int textLen, int accelerationResumePos, boolean anchored) {
+    int limit = textLen;
+    if (hasActiveStateAccelerators(anchored)
+        && pos < stateAccelResumePos
+        && stateAccelResumePos < limit) {
+      limit = stateAccelResumePos;
+    }
+    if (pos < accelerationResumePos && accelerationResumePos < limit) {
+      limit = accelerationResumePos;
+    }
+    return limit;
+  }
+
+  private int fastLoopLimit(int resumeLimit, int posDepThreshold) {
+    int limit =
+        hasPositionDependentTransitions ? Math.min(resumeLimit, posDepThreshold - 1) : resumeLimit;
+    if (innerProbeState == INNER_PROBE_WAITING) {
+      // Reuse the scan limit to pay the budget without polling a long threshold in the loop.
+      limit = (int) Math.min(limit, innerProbeResumePos);
+    }
+    return limit;
+  }
+
+  private int findStateEscape(State s, InputScanner text, int pos, int end) {
+    StateAccelerator accelerator = s.accelerator;
+    boolean skipsNonAscii = s.accelSkipsNonAscii;
+    int escape =
+        skipsNonAscii
+            ? StateAccelerator.findNextEscape(accelerator, text, pos, end)
+            : StateAccelerator.findNextAsciiOrNonAsciiEscape(accelerator, text, pos, end);
     nativeScanUnits +=
-        StateAccelerator.cheapScanUnits(accelerator, text, (escape < 0 ? end : escape) - pos, true);
+        StateAccelerator.cheapScanUnits(
+            accelerator, text, (escape < 0 ? end : escape) - pos, skipsNonAscii);
     return escape;
   }
 
@@ -2567,9 +2740,13 @@ final class Dfa {
 
   private int fastForwardStartState(
       InputScanner text, int pos, int startSkipLimit, State startState) {
-    if (startState != null && startState.accelerator != null) {
+    if (startState != null && startState.accelerator != null && !startState.isMatch()) {
       int limit = hasPositionDependentTransitions ? startSkipLimit : text.length();
-      int idx = StateAccelerator.findNextEscape(startState.accelerator, text, pos, limit);
+      int idx =
+          startState.accelSkipsNonAscii
+              ? StateAccelerator.findNextEscape(startState.accelerator, text, pos, limit)
+              : StateAccelerator.findNextAsciiOrNonAsciiEscape(
+                  startState.accelerator, text, pos, limit);
       if (idx >= 0) {
         return idx;
       }
@@ -2629,6 +2806,7 @@ final class Dfa {
     }
     beginSearch(startPos);
     nativeScanUnits = 0;
+    resetStateAcceleration(startPos);
     int pos = startPos;
     int textLen = text.length();
     String stringText =
@@ -2652,7 +2830,8 @@ final class Dfa {
     // Stop before a transition into that range so the uncached ordered closure can evaluate MATCH.
     int startSkipLimit =
         matchEndAssertion != 0 ? text.retreatByCodePoints(posDepThreshold, 1) : posDepThreshold - 1;
-    int stateSkipLimit = matchEndAssertion != 0 ? startSkipLimit : textLen;
+    int stateSkipLimit =
+        matchEndAssertion != 0 ? startSkipLimit : (dollarEnd ? trailingTermStart : textLen);
 
     State s = searchStartState(text, startPos, anchored, false);
     if (s == null) {
@@ -2728,6 +2907,7 @@ final class Dfa {
     while (pos < textLen) {
       updateInnerProbeState(pos);
       if (s.isStartState
+          && !s.isMatch()
           && ((pos >= accelerationResumePos && pos != preselectedPos && textLen - pos >= minSkip)
               || (!matched && innerProbeState == INNER_PROBE_READY))) {
         int nextPos = fastForward(text, pos, startSkipLimit, s, utf8Cursor, !matched);
@@ -2777,30 +2957,25 @@ final class Dfa {
           }
         }
       }
-      if (s.accelerator != null && (!s.isStartState || anchored) && (stateSkipLimit - pos >= 16)) {
-        int nextPos = findStateEscape(s.accelerator, text, pos, stateSkipLimit);
-        if (nextPos == -1) {
-          pos = stateSkipLimit;
-          break;
-        }
+      if (s.accelerator != null) {
+        int accel = tryStateAcceleration(s, text, pos, stateSkipLimit, anchored);
+        int nextPos = accel < 0 ? ~accel : accel;
         if (nextPos > pos) {
           pos = nextPos;
-          if (pos >= textLen) {
+          if (acceptsMatchAt(s, pos, needEndMatch, textLen, trailingTermStart)) {
+            matched = true;
+            matchEnd = pos;
+          }
+          if (pos >= textLen || accel < 0) {
             break;
           }
         }
       }
       boolean breakOnAcceleratedState =
-          innerProbeState == INNER_PROBE_READY
-              || pos >= accelerationResumePos
-              || hasStateAccelerators;
+          shouldBreakOnAcceleratedState(pos, accelerationResumePos, anchored);
       boolean hitAcceleratedState = false;
-      int limit =
-          hasPositionDependentTransitions ? Math.min(textLen, posDepThreshold - 1) : textLen;
-      if (innerProbeState == INNER_PROBE_WAITING) {
-        // Reuse the scan limit to pay the budget without polling a long threshold in the loop.
-        limit = (int) Math.min(limit, innerProbeResumePos);
-      }
+      int resumeLimit = resumeLimit(pos, textLen, accelerationResumePos, anchored);
+      int limit = fastLoopLimit(resumeLimit, posDepThreshold);
       int sId = s.id * numClasses;
       if (breakOnAcceleratedState) {
         while (pos < limit) {
@@ -2920,6 +3095,9 @@ final class Dfa {
       if (hasPositionDependentTransitions && pos + 1 >= posDepThreshold) {
         break;
       }
+      if (pos == resumeLimit) {
+        continue;
+      }
       if (innerProbeState == INNER_PROBE_WAITING && pos >= innerProbeResumePos) {
         continue;
       }
@@ -2935,6 +3113,7 @@ final class Dfa {
     while (s != deadState && pos <= textLen) {
       updateInnerProbeState(pos);
       if (s.isStartState
+          && !s.isMatch()
           && ((pos >= accelerationResumePos && pos != preselectedPos && textLen - pos >= minSkip)
               || (!matched && innerProbeState == INNER_PROBE_READY))) {
         int nextPos = fastForward(text, pos, startSkipLimit, s, utf8Cursor, !matched);
@@ -2986,16 +3165,14 @@ final class Dfa {
               ? (int) Math.min(Integer.MAX_VALUE, innerProbeResumePos)
               : Integer.MAX_VALUE;
       do {
-        if (s.accelerator != null
-            && (stateSkipLimit - pos >= 16)
-            && (!s.isStartState || anchored)) {
-          int nextPos = findStateEscape(s.accelerator, text, pos, stateSkipLimit);
-          if (nextPos == -1) {
-            pos = stateSkipLimit;
-          } else if (nextPos > pos) {
+        if (s.accelerator != null) {
+          int accel = tryStateAcceleration(s, text, pos, stateSkipLimit, anchored);
+          int nextPos = accel < 0 ? ~accel : accel;
+          if (nextPos > pos) {
             pos = nextPos;
-            if (pos > textLen) {
-              break generalLoop;
+            if (acceptsMatchAt(s, pos, needEndMatch, textLen, trailingTermStart)) {
+              matched = true;
+              matchEnd = pos;
             }
           }
         }

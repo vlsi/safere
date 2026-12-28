@@ -42,6 +42,16 @@ final class IncubatorVectorScanProvider implements VectorScanProvider {
   }
 
   @Override
+  public int indexOfNonAscii(byte[] bytes, int offset, int length, int start) {
+    return ByteVectorScan.indexOfNonAscii(bytes, offset, length, start);
+  }
+
+  @Override
+  public int indexOfByteOrNonAscii(byte[] bytes, int offset, int length, byte target, int start) {
+    return ByteVectorScan.indexOfByteOrNonAscii(bytes, offset, length, target, start);
+  }
+
+  @Override
   public int indexOfAsciiClass(byte[] bytes, int offset, int length, int[] ranges, int start) {
     return ByteVectorScan.indexOfAsciiClass(bytes, offset, length, ranges, start);
   }
@@ -52,9 +62,21 @@ final class IncubatorVectorScanProvider implements VectorScanProvider {
   }
 
   @Override
+  public int indexOfBytePairOrNonAscii(
+      byte[] bytes, int offset, int length, byte b0, byte b1, int start) {
+    return ByteVectorScan.indexOfBytePairOrNonAscii(bytes, offset, length, b0, b1, start);
+  }
+
+  @Override
   public int indexOfByteTriple(
       byte[] bytes, int offset, int length, byte b0, byte b1, byte b2, int start) {
     return ByteVectorScan.indexOfByteTriple(bytes, offset, length, b0, b1, b2, start);
+  }
+
+  @Override
+  public int indexOfByteTripleOrNonAscii(
+      byte[] bytes, int offset, int length, byte b0, byte b1, byte b2, int start) {
+    return ByteVectorScan.indexOfByteTripleOrNonAscii(bytes, offset, length, b0, b1, b2, start);
   }
 
   @Override

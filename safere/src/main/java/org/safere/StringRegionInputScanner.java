@@ -335,6 +335,17 @@ final class StringRegionInputScanner implements InputScanner, CharSequence {
   }
 
   @Override
+  public int indexOfNonAscii(int fromIndex, int limit) {
+    int start = Math.max(0, fromIndex);
+    int end = Math.min(limit, length);
+    if (start >= end) {
+      return -1;
+    }
+    int found = StringInputScanner.indexOfNonAscii(text, base + start, base + end);
+    return found < 0 ? -1 : found - base;
+  }
+
+  @Override
   public int indexOfAscii(int ascii, int fromIndex, int limit) {
     int start = Math.max(0, fromIndex);
     int end = Math.min(limit, length);
@@ -350,41 +361,59 @@ final class StringRegionInputScanner implements InputScanner, CharSequence {
 
   @Override
   public int indexOfAsciiOrNonAscii(int ascii, int fromIndex, int limit) {
-    return indexOfAsciiSet(ascii, ascii, ascii, true, fromIndex, limit);
+    int start = Math.max(0, fromIndex);
+    int end = Math.min(limit, length);
+    if (start >= end) {
+      return -1;
+    }
+    int found = StringInputScanner.indexOfAsciiOrNonAscii(text, ascii, base + start, base + end);
+    return found < 0 ? -1 : found - base;
   }
 
   @Override
   public int indexOfAsciiPair(int c1, int c2, int fromIndex, int limit) {
-    return indexOfAsciiSet(c1, c2, c2, false, fromIndex, limit);
+    int start = Math.max(0, fromIndex);
+    int end = Math.min(limit, length);
+    if (start >= end) {
+      return -1;
+    }
+    int found = StringInputScanner.indexOfAsciiPair(text, c1, c2, base + start, base + end);
+    return found < 0 ? -1 : found - base;
   }
 
   @Override
   public int indexOfAsciiPairOrNonAscii(int c1, int c2, int fromIndex, int limit) {
-    return indexOfAsciiSet(c1, c2, c2, true, fromIndex, limit);
+    int start = Math.max(0, fromIndex);
+    int end = Math.min(limit, length);
+    if (start >= end) {
+      return -1;
+    }
+    int found =
+        StringInputScanner.indexOfAsciiPairOrNonAscii(text, c1, c2, base + start, base + end);
+    return found < 0 ? -1 : found - base;
   }
 
   @Override
   public int indexOfAsciiTriple(int c1, int c2, int c3, int fromIndex, int limit) {
-    return indexOfAsciiSet(c1, c2, c3, false, fromIndex, limit);
+    int start = Math.max(0, fromIndex);
+    int end = Math.min(limit, length);
+    if (start >= end) {
+      return -1;
+    }
+    int found = StringInputScanner.indexOfAsciiTriple(text, c1, c2, c3, base + start, base + end);
+    return found < 0 ? -1 : found - base;
   }
 
   @Override
   public int indexOfAsciiTripleOrNonAscii(int c1, int c2, int c3, int fromIndex, int limit) {
-    return indexOfAsciiSet(c1, c2, c3, true, fromIndex, limit);
-  }
-
-  private int indexOfAsciiSet(int c1, int c2, int c3, boolean nonAscii, int from, int limit) {
+    int start = Math.max(0, fromIndex);
     int end = Math.min(limit, length);
-    for (int pos = Math.max(0, from); pos < end; pos++) {
-      if (WorkCounterConfig.ENABLED) {
-        WorkCounter.record();
-      }
-      char c = text.charAt(base + Objects.checkIndex(pos, length));
-      if (c == c1 || c == c2 || c == c3 || (nonAscii && c >= 128)) {
-        return pos;
-      }
+    if (start >= end) {
+      return -1;
     }
-    return -1;
+    int found =
+        StringInputScanner.indexOfAsciiTripleOrNonAscii(text, c1, c2, c3, base + start, base + end);
+    return found < 0 ? -1 : found - base;
   }
 
   @Override

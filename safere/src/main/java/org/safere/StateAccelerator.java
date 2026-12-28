@@ -29,6 +29,9 @@ sealed interface StateAccelerator {
   /** Counts units whose scan amortized the cost of entering the accelerator. */
   static int cheapScanUnits(
       StateAccelerator accelerator, InputScanner text, int skipped, boolean skipsNonAscii) {
+    if (skipsNonAscii && accelerator instanceof NoAsciiEscape) {
+      return skipped;
+    }
     if (text instanceof Utf8InputScanner) {
       // Short runs can end in the scalar prologue. Keep a fixed charge on each byte scan.
       return Math.max(0, skipped - 2 * Long.BYTES);
@@ -49,6 +52,7 @@ sealed interface StateAccelerator {
   static int findNextEscape(
       StateAccelerator accelerator, InputScanner text, int fromIndex, int limit) {
     return switch (accelerator) {
+      case NoAsciiEscape unused -> -1;
       case SingleAsciiEscape single -> text.indexOfAscii(single.escape(), fromIndex, limit);
       case AsciiPairEscape pair -> text.indexOfAsciiPair(pair.c1(), pair.c2(), fromIndex, limit);
       case AsciiTripleEscape triple ->
@@ -57,14 +61,16 @@ sealed interface StateAccelerator {
   }
 
   /**
-   * Fast-forwards to the next ASCII escape or non-ASCII input unit for an ASCII-only automaton.
+   * Fast-forwards to the next ASCII escape or non-ASCII input unit for a state whose non-ASCII
+   * transitions do not all self-loop.
    *
-   * <p>Unlike {@link #findNextEscape}, this must stop at non-ASCII input because the caller has not
-   * modeled non-ASCII transitions in its transition table.
+   * <p>Unlike {@link #findNextEscape}, this must stop at non-ASCII input because at least one
+   * non-ASCII code point can leave the accelerated state.
    */
   static int findNextAsciiOrNonAsciiEscape(
       StateAccelerator accelerator, InputScanner text, int fromIndex, int limit) {
     return switch (accelerator) {
+      case NoAsciiEscape unused -> text.indexOfNonAscii(fromIndex, limit);
       case SingleAsciiEscape single ->
           text.indexOfAsciiOrNonAscii(single.escape(), fromIndex, limit);
       case AsciiPairEscape pair ->
@@ -73,6 +79,24 @@ sealed interface StateAccelerator {
           text.indexOfAsciiTripleOrNonAscii(
               triple.c1(), triple.c2(), triple.c3(), fromIndex, limit);
     };
+  }
+
+  /**
+   * Accelerator for a state where every ASCII character self-loops (e.g. trailing {@code (?s).*} or
+   * a negated non-ASCII class).
+   */
+  record NoAsciiEscape() implements StateAccelerator {
+    static final NoAsciiEscape INSTANCE = new NoAsciiEscape();
+
+    @Override
+    public int findEscape(InputScanner text, int fromIndex, int limit) {
+      return -1;
+    }
+
+    @Override
+    public AcceleratorPolicy policy() {
+      return AcceleratorPolicy.LITERAL;
+    }
   }
 
   /** Accelerator for a single escape character (e.g. quote {@code '"'} or newline {@code '\n'}). */
