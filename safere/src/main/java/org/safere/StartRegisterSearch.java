@@ -481,12 +481,215 @@ final class StartRegisterSearch {
     if (leadingExpansionCursor != null) {
       leadingExpansionCursor.reset();
     }
-    // Pure-ASCII UTF-8 searches keep the shared 128-entry table; nonAsciiColumn widens it lazily on
-    // the first decoded code point below Dfa.LOW_LIMIT.
-    if (lowColumns == null || (lowColumns.length == 128 && !(text instanceof Utf8InputScanner))) {
-      lowColumns = text instanceof Utf8InputScanner ? AsciiColumns.COLUMNS : buildLowColumns();
+    if (text instanceof Utf8InputScanner utf8) {
+      // Pure-ASCII UTF-8 searches keep the shared 128-entry table; the UTF-8 loop and
+      // nonAsciiColumn widen it lazily on the first decoded code point below Dfa.LOW_LIMIT.
+      if (lowColumns == null) {
+        lowColumns = AsciiColumns.COLUMNS;
+      }
+      return searchUtf8(utf8, startPos);
+    }
+    if (lowColumns == null || lowColumns.length == 128) {
+      lowColumns = buildLowColumns();
     }
     return search(text, startPos);
+  }
+
+  @MaxBytecodeSize(
+      value = 1010,
+      reason =
+          "Loop root: UTF-8 scalar loop of the start-register find handling ASCII and 2-byte UTF-8"
+              + " (U+0080..U+07FF) inline on transitions[], compiled on its own.")
+  private long searchUtf8(Utf8InputScanner text, int startPos) {
+    int len = text.length();
+    St s = startState(text, startPos);
+    if (s == null || s.matchRank != NONE) {
+      return FALLBACK;
+    }
+    int r0 = -1;
+    int r1 = -1;
+    int matchStart = -2;
+    int matchEnd = -1;
+    int pos = startPos;
+    byte[] bytes = text.bytes();
+    int base = text.offset();
+    int[] transitions = this.transitions;
+    int[] lowColumns = this.lowColumns;
+    int row = this.row;
+    int stateOffset = s.id * row;
+    int resumePos =
+        utf8Policy != null ? AdaptiveBackoff.resumePos(startBackoff) : Integer.MAX_VALUE;
+    boolean startEntry = false;
+    int handoffPos = handoffLimit(startPos, Math.min(START_LOOP_HANDOFF_DISTANCE, handoffDistance));
+    int fullHandoffPos = handoffLimit(startPos, handoffDistance);
+    int blindEvents = 0;
+    int events = 0;
+    while (true) {
+      if (startEntry) {
+        startEntry = false;
+        if (pos > handoffPos) {
+          return stop(HANDOFF - pos, pos);
+        }
+        if (pos >= resumePos) {
+          long restart = restart(text, pos, len, stateOffset);
+          resumePos = AdaptiveBackoff.resumePos(startBackoff);
+          if (restart < 0) {
+            return restart;
+          }
+          transitions = this.transitions;
+          stateOffset = (int) restart;
+          pos = (int) (restart >>> 32);
+        }
+      }
+      // Plain cached transitions on ASCII and valid 2-byte UTF-8 (0..Dfa.LOW_LIMIT-1) keep both
+      // registers. On exit, ch, step, and t describe pos.
+      int ch = -1;
+      int step = 1;
+      int t = 0;
+      while (pos < len) {
+        byte b0 = bytes[base + pos];
+        if (b0 >= 0) {
+          if (WorkCounterConfig.ENABLED) {
+            WorkCounter.recordForwardDfaStep();
+          }
+          t = transitions[stateOffset + b0];
+          if (t <= 0) {
+            ch = b0;
+            step = 1;
+            break;
+          }
+          pos++;
+        } else if (b0 >= (byte) 0xC2 && b0 <= (byte) 0xDF && pos + 1 < len) {
+          byte b1 = bytes[base + pos + 1];
+          if (b1 >= (byte) 0xC0) {
+            ch = -1;
+            break;
+          }
+          if (lowColumns.length < Dfa.LOW_LIMIT) {
+            lowColumns = widenLowColumns();
+          }
+          int cp2 = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+          if (WorkCounterConfig.ENABLED) {
+            WorkCounter.recordForwardDfaStep();
+          }
+          t = transitions[stateOffset + lowColumns[cp2]];
+          if (t <= 0) {
+            ch = cp2;
+            step = 2;
+            break;
+          }
+          pos += 2;
+        } else {
+          ch = -1;
+          break;
+        }
+        if (t >= START_ENTRY) {
+          if (t >= MATCH1) {
+            matchEnd = pos;
+            if (t >= MATCH0) {
+              matchStart = r0;
+              t -= MATCH0;
+            } else {
+              matchStart = r1;
+              t -= MATCH1;
+            }
+          } else {
+            t -= START_ENTRY;
+            if (pos > handoffPos || pos >= resumePos) {
+              stateOffset = t;
+              startEntry = true;
+              break;
+            }
+          }
+        }
+        stateOffset = t;
+      }
+      if (startEntry) {
+        continue;
+      }
+      int cp;
+      int nextPos;
+      int column;
+      if (pos >= len) {
+        cp = -1;
+        nextPos = pos;
+        column = eotColumn;
+        t = transitions[stateOffset + column];
+      } else if (ch >= 0) {
+        cp = ch;
+        nextPos = pos + step;
+        column = lowColumns[ch];
+      } else {
+        if (WorkCounterConfig.ENABLED) {
+          WorkCounter.recordForwardDfaStep();
+        }
+        long decoded = text.decodeForward(pos);
+        cp = InputScanner.codePoint(decoded);
+        nextPos = InputScanner.position(decoded);
+        column = nonAsciiColumn(cp);
+        lowColumns = this.lowColumns;
+        t = transitions[stateOffset + column];
+      }
+      if (t == ACCEL) {
+        pos = selfLoopEnd(text, stateOffset, nextPos, len);
+        continue;
+      }
+      if (t == 0) {
+        t = computeTransition(stateOffset, cp, column);
+        if (t == 0) {
+          return stop(FALLBACK, pos);
+        }
+        transitions = this.transitions;
+        if (t == ACCEL) {
+          continue;
+        }
+      }
+      if (t > 0) {
+        if (t >= MATCH1) {
+          matchEnd = nextPos;
+          if (t >= MATCH0) {
+            matchStart = r0;
+            t -= MATCH0;
+          } else {
+            matchStart = r1;
+            t -= MATCH1;
+          }
+        } else if (t >= START_ENTRY) {
+          t -= START_ENTRY;
+          startEntry = true;
+        }
+        stateOffset = t;
+        pos = nextPos;
+        continue;
+      }
+      int info = -t - 1;
+      events++;
+      int deferred = infoDeferredRank[info];
+      if (deferred != NONE) {
+        matchStart = start(deferred, r0, r1, pos);
+        matchEnd = pos;
+      }
+      int n0 = register(infoSrc0[info], r0, r1, pos);
+      r1 = register(infoSrc1[info], r0, r1, pos);
+      r0 = n0;
+      handoffPos = fullHandoffPos;
+      int next = infoNext[info];
+      int rank = matchRankOf[next];
+      if (rank != NONE) {
+        matchStart = start(rank, r0, r1, nextPos);
+        matchEnd = nextPos;
+      }
+      if (stopOf[next] || cp < 0) {
+        searchEvents = events;
+        return stop(finish(matchStart, matchEnd), nextPos);
+      }
+      if (r0 < 0 && blindFallback(startPos, nextPos, ++blindEvents)) {
+        return FALLBACK;
+      }
+      stateOffset = next * row;
+      pos = nextPos;
+      startEntry = startLikeOf[next];
+    }
   }
 
   @MaxBytecodeSize(
@@ -1052,12 +1255,20 @@ final class StartRegisterSearch {
       if (pos > 0) {
         int cp = text.codePointBefore(pos);
         boolean word = Nfa.isWordChar(cp);
-        index |= (word ? 1 : 0) | ((cp < 128 ? word : Nfa.isUnicodeWordChar(cp)) ? 2 : 0);
+        boolean unicodeWord =
+            cp < 128
+                ? word
+                : (cp < Dfa.LOW_LIMIT ? Dfa.isLowUnicodeWordChar(cp) : Nfa.isUnicodeWordChar(cp));
+        index |= (word ? 1 : 0) | (unicodeWord ? 2 : 0);
       }
       if (pos < text.length()) {
         int cp = text.codePointAt(pos);
         boolean word = Nfa.isWordChar(cp);
-        index |= (word ? 4 : 0) | ((cp < 128 ? word : Nfa.isUnicodeWordChar(cp)) ? 8 : 0);
+        boolean unicodeWord =
+            cp < 128
+                ? word
+                : (cp < Dfa.LOW_LIMIT ? Dfa.isLowUnicodeWordChar(cp) : Nfa.isUnicodeWordChar(cp));
+        index |= (word ? 4 : 0) | (unicodeWord ? 8 : 0);
       }
     }
     St s = startStates[index];

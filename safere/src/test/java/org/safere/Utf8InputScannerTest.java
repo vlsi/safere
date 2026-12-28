@@ -401,16 +401,17 @@ class Utf8InputScannerTest {
 
   /**
    * Smallest input that selects the SWAR candidate filter over the skip loop, mirroring {@code
-   * Utf8InputScanner.MIN_FILTER_LENGTH} and {@code FILTER_LENGTH_FACTOR}. Tests run each scenario
-   * both below and above this bound so that both search paths are covered.
+   * ByteSwarScan.MIN_FILTER_LENGTH} and {@code FILTER_LENGTH_FACTOR}. Tests run each scenario both
+   * below and above this bound so that both search paths are covered.
    */
   private static int filterThreshold(int literalLength) {
-    return Math.max(64, literalLength * 40);
+    return (int) ByteSwarScan.filterThreshold(literalLength);
   }
 
   @Test
   void literalSearchSizeArithmeticDoesNotOverflowForLargeArrays() {
-    assertThat(ByteSwarScan.filterThreshold(Integer.MAX_VALUE)).isEqualTo(85_899_345_880L);
+    assertThat(ByteSwarScan.filterThreshold(Integer.MAX_VALUE))
+        .isEqualTo((long) Integer.MAX_VALUE * ByteSwarScan.FILTER_LENGTH_FACTOR);
     assertThat(WorkLimit.forRemaining(Integer.MAX_VALUE)).isEqualTo(4_294_967_294L);
   }
 
@@ -1001,5 +1002,145 @@ class Utf8InputScannerTest {
     byte[] bytes = text.getBytes(UTF_8);
     return new Utf8InputScanner(bytes, 0, bytes.length)
         .indexOfMixedPair(ascii, sequence, start, bytes.length);
+  }
+
+  @Test
+  void shortLiteralSearchCoversCrossoverLengthsAndCommonSuffixBytes() {
+    String lineUnit = "def f(x, y): return x + y  ";
+    for (String literal : List.of("# ", "a ", "noqa", "catapult", "#", "a@b")) {
+      byte[] needle = literal.getBytes(UTF_8);
+      int[] failure = literalFailure(needle);
+      int[] shifts = literalShifts(needle);
+      int rareOffset = RarityOracle.rarestUtf8LiteralByteOffset(needle);
+      for (int len : new int[] {0, 1, 2, 15, 16, 24, 32, 48, 64, 76, 80, 128, 160}) {
+        String base = lineUnit.repeat((len / lineUnit.length()) + 2).substring(0, len);
+        for (int place : new int[] {-1, 0, len / 2, Math.max(0, len - needle.length)}) {
+          String haystack = base;
+          if (place >= 0 && place + needle.length <= len) {
+            haystack = base.substring(0, place) + literal + base.substring(place + needle.length);
+          }
+          byte[] raw = ("XYZ" + haystack + "XYZ").getBytes(UTF_8);
+          Utf8InputScanner scanner = new Utf8InputScanner(raw, 3, haystack.getBytes(UTF_8).length);
+          for (int start : new int[] {0, Math.min(1, len), len / 3, Math.max(0, len - 4)}) {
+            int expected = haystack.indexOf(literal, start);
+            assertThat(scanner.indexOf(needle, failure, shifts, start))
+                .as("indexOf(%s) len=%d place=%d start=%d", literal, len, place, start)
+                .isEqualTo(expected);
+            assertThat(scanner.indexOf(needle, failure, shifts, start, rareOffset))
+                .as("indexOfRare(%s) len=%d place=%d start=%d", literal, len, place, start)
+                .isEqualTo(expected);
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void lowBitmapClassScanMatchesReferenceAcrossUtf8WidthsAndMalformedBytes() {
+    assertThat(CharClassScanInfo.buildLowBitmap(new int[] {'a', 'z'})).isNull();
+    assertThat(CharClassScanInfo.buildLowBitmap(new int[0])).isNull();
+
+    for (String regex : List.of("\\p{L}", "[А-ЯЁ]", "[\\u0080\\u07FF]", "[a-zА-Я\\u0800\\uFFFD]")) {
+      Pattern pattern = Pattern.compile(regex);
+      CharClassScanInfo info = pattern.matchDescriptor().singleCharClass();
+      assertThat(info).isNotNull();
+      long[] lowBitmap = CharClassScanInfo.buildLowBitmap(info.ranges());
+      assertThat(lowBitmap).isNotNull();
+      for (int cp = 0; cp < Dfa.LOW_LIMIT; cp++) {
+        boolean bit = (lowBitmap[cp >>> 6] & (1L << cp)) != 0;
+        assertThat(bit).as("%s cp=U+%04X", regex, cp).isEqualTo(info.contains(cp));
+      }
+
+      List<byte[]> inputs =
+          List.of(
+              "12345678901234567890 привет Мир! \u0080 \u07FF \u0800 日本語 😀".getBytes(UTF_8),
+              "абвгдеёжзийклмнопрстуфхцчшщъыьэюяАБВ".getBytes(UTF_8),
+              "   \u007F\u0080\u00FF\u07FF\u0800".getBytes(UTF_8),
+              new byte[] {(byte) 0xD0},
+              new byte[] {(byte) 0xC0, (byte) 0x80, (byte) 0xD0, (byte) 0x90},
+              new byte[] {(byte) 0xC1, (byte) 0xBF, (byte) 0xD0, 'a', (byte) 0xD0, (byte) 0x90},
+              new byte[] {(byte) 0x80, (byte) 0xBF, (byte) 0xD0, (byte) 0x90});
+
+      for (byte[] bytes : inputs) {
+        byte[] framed = new byte[bytes.length + 5];
+        framed[0] = (byte) 0xD0;
+        framed[1] = (byte) 0x90;
+        System.arraycopy(bytes, 0, framed, 2, bytes.length);
+        framed[2 + bytes.length] = (byte) 0xD0;
+        Utf8InputScanner scanner = new Utf8InputScanner(framed, 2, bytes.length);
+        for (int start = 0; start <= bytes.length; start++) {
+          for (int limit : new int[] {start, Math.max(start, bytes.length - 1), bytes.length}) {
+            int expected =
+                scanner.indexOfCodePointClass(
+                    info.ranges(), info.bitmap0(), info.bitmap1(), start, limit);
+            int actual =
+                scanner.indexOfCodePointClass(
+                    info.ranges(), info.bitmap0(), info.bitmap1(), lowBitmap, start, limit);
+            assertThat(actual)
+                .as("%s start=%d limit=%d len=%d", regex, start, limit, bytes.length)
+                .isEqualTo(expected);
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void isCodePointBoundaryAndDecodeBackwardAgreeWithOracleOnValidAndMalformedBytes() {
+    List<byte[]> samples =
+        List.of(
+            "a\u007F\u0080\u0410\u044F\u07FF\u0800東\uD83D\uDE00z".getBytes(UTF_8),
+            new byte[] {
+              (byte) 0x80, (byte) 0xBF, (byte) 0xC0, (byte) 0x80, (byte) 0xC1, (byte) 0xBF
+            },
+            new byte[] {(byte) 0xC2, (byte) 0x80, (byte) 0xDF, (byte) 0xBF, (byte) 0xC2},
+            new byte[] {
+              (byte) 0xE0,
+              (byte) 0xC2,
+              (byte) 0x80,
+              (byte) 0xD0,
+              'x',
+              (byte) 0xF0,
+              (byte) 0x90,
+              (byte) 0x80
+            });
+    for (byte[] bytes : samples) {
+      byte[] framed = new byte[bytes.length + 4];
+      framed[0] = (byte) 0xC2;
+      framed[1] = (byte) 0x80;
+      System.arraycopy(bytes, 0, framed, 2, bytes.length);
+      Utf8InputScanner scanner = new Utf8InputScanner(framed, 2, bytes.length);
+      for (int pos = 0; pos <= bytes.length; pos++) {
+        boolean oracleBoundary = true;
+        for (int start = Math.max(0, pos - 3); start < pos; start++) {
+          if (InputScanner.position(scanner.decodeForward(start)) > pos) {
+            oracleBoundary = false;
+            break;
+          }
+        }
+        assertThat(scanner.isCodePointBoundary(pos))
+            .as("isCodePointBoundary(%d) len=%d", pos, bytes.length)
+            .isEqualTo(oracleBoundary);
+
+        if (pos > 0) {
+          long oracleBackward = InputScanner.decoded(0xFFFD, pos - 1);
+          int last = bytes[pos - 1] & 0xFF;
+          if (last < 0x80) {
+            oracleBackward = InputScanner.decoded(last, pos - 1);
+          } else {
+            for (int start = pos - 2; start >= Math.max(0, pos - 4); start--) {
+              long fwd = scanner.decodeForward(start);
+              if (InputScanner.position(fwd) == pos) {
+                oracleBackward = InputScanner.decoded(InputScanner.codePoint(fwd), start);
+                break;
+              }
+            }
+          }
+          assertThat(scanner.decodeBackward(pos))
+              .as("decodeBackward(%d) len=%d", pos, bytes.length)
+              .isEqualTo(oracleBackward);
+        }
+      }
+    }
   }
 }

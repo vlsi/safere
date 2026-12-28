@@ -338,6 +338,13 @@ final class Dfa {
   /** Per-search grapheme context. Set only while a search method is active. */
   private GraphemeSupport.Context graphemeContext;
 
+  // Scratch fields carrying state out of scanCachedForwardUtf8 without per-call allocation.
+  private int utf8ScanPos;
+  private State utf8ScanState;
+  private boolean utf8ScanMatched;
+  private int utf8ScanMatchEnd;
+  private boolean utf8ScanContinue;
+
   /**
    * Input positions this DFA has covered since the state cache was last emptied.
    *
@@ -1295,6 +1302,9 @@ final class Dfa {
    */
   private long scanCachedForwardLow(
       InputScanner text, String stringText, int pos, int limit, State state) {
+    if (stringText == null && text instanceof Utf8InputScanner utf8) {
+      return scanCachedForwardLowUtf8(utf8, pos, limit, state.id * numClasses);
+    }
     int offset = state.id * numClasses;
     int[] transitions = this.transitions;
     int[] lowClassMap = this.lowClassMap;
@@ -1316,6 +1326,180 @@ final class Dfa {
     return ((long) pos << 32) | stateId(offset);
   }
 
+  /**
+   * UTF-8 counterpart to {@link #scanCachedForwardLow}: stays on {@code transitions[]} across both
+   * ASCII and valid 2-byte UTF-8 ({@code U+0080..U+07FF}). Requiring {@code pos + 1 < limit} both
+   * bounds the second byte and guarantees {@code pos + 2 < posDepThreshold} when {@code limit <=
+   * posDepThreshold - 1}.
+   */
+  private long scanCachedForwardLowUtf8(Utf8InputScanner utf8, int pos, int limit, int offset) {
+    byte[] bytes = utf8.bytes();
+    int base = utf8.offset();
+    int[] transitions = this.transitions;
+    int[] lowClassMap = this.lowClassMap;
+    while (pos < limit) {
+      byte b0 = bytes[base + pos];
+      int cp;
+      int step;
+      if (b0 >= 0) {
+        cp = b0;
+        step = 1;
+      } else if (b0 >= (byte) 0xC2 && b0 <= (byte) 0xDF && pos + 1 < limit) {
+        byte b1 = bytes[base + pos + 1];
+        if (b1 >= (byte) 0xC0) {
+          break;
+        }
+        cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+        step = 2;
+      } else {
+        break;
+      }
+      int next = transitions[offset + lowClassMap[cp]];
+      if (next <= 0) {
+        break;
+      }
+      if (WorkCounterConfig.ENABLED) {
+        WorkCounter.recordForwardDfaStep();
+      }
+      offset = next;
+      pos += step;
+    }
+    return ((long) pos << 32) | stateId(offset);
+  }
+
+  /**
+   * Cached forward DFA scan over ASCII and valid 2-byte UTF-8 ({@code U+0080..U+07FF}), entered
+   * from {@link #doSearchInternal} only when the ASCII fast loop stops on a non-ASCII UTF-8 byte.
+   * Returns a non-null {@link SearchResult} on an earliest-match exit; otherwise publishes the
+   * resulting cursor and state in {@code utf8Scan*} fields (or {@code utf8ScanPos = -1} when not
+   * entered).
+   */
+  @MaxBytecodeSize(
+      value = 620,
+      reason =
+          "Loop root: cached forward DFA loop for UTF-8 ASCII + 2-byte sequences, compiled on its"
+              + " own to keep doSearchInternal's String/ASCII fast path untouched.")
+  private SearchResult scanCachedForwardUtf8(
+      InputScanner text,
+      int pos,
+      int limit,
+      int textLen,
+      int posDepThreshold,
+      State state,
+      boolean needEndMatch,
+      boolean longest,
+      boolean breakOnAcceleratedState,
+      boolean matched,
+      int matchEnd,
+      long backoff) {
+    utf8ScanPos = -1;
+    if (!(text instanceof Utf8InputScanner utf8)) {
+      return null;
+    }
+    byte[] bytes = utf8.bytes();
+    int base = utf8.offset();
+    if (bytes[base + pos] >= 0) {
+      return null;
+    }
+    int[] transitions = this.transitions;
+    State[] statesById = this.statesById;
+    boolean[] isAcceleratedState = this.isAcceleratedState;
+    int[] lowClassMap = this.lowClassMap;
+    int sId = state.id * numClasses;
+    boolean hitAcceleratedState = false;
+    while (pos < limit) {
+      byte b0 = bytes[base + pos];
+      int cp;
+      int step;
+      if (b0 >= 0) {
+        cp = b0;
+        step = 1;
+      } else if (b0 >= (byte) 0xC2 && b0 <= (byte) 0xDF && pos + 1 < limit) {
+        byte b1 = bytes[base + pos + 1];
+        if (b1 >= (byte) 0xC0) {
+          break;
+        }
+        cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+        step = 2;
+      } else {
+        break;
+      }
+      int cls = lowClassMap[cp];
+      int nsId = transitions[sId + cls];
+      if (nsId <= 0) {
+        if (nsId == 0) {
+          break;
+        }
+        if (WorkCounterConfig.ENABLED) {
+          WorkCounter.recordForwardDfaStep();
+        }
+        if (nsId == DEAD_TAG) {
+          sId = 0;
+          break;
+        }
+        nsId = -nsId;
+        State ns = statesById[stateId(nsId)];
+        if (ns.isMatch() && !needEndMatch) {
+          boolean useBefore =
+              (ns.flags & (FLAG_MATCH_BEFORE | FLAG_MATCH_AFTER_DEFERRED)) == FLAG_MATCH_BEFORE;
+          int endPos = useBefore ? pos : pos + step;
+          if (!longest && ns.isHighestPriorityMatch) {
+            return completeForwardSearch(true, endPos, pos, backoff);
+          }
+          matched = true;
+          matchEnd = endPos;
+        }
+        if (breakOnAcceleratedState
+            && ns.isStartState
+            && (innerProbeState == INNER_PROBE_READY || innerProbeState == INNER_PROBE_USED)) {
+          if (innerProbeState == INNER_PROBE_USED) {
+            pendingFailureTransitionIndex = sId + cls;
+          }
+          sId = nsId;
+          pos += step;
+          hitAcceleratedState = true;
+          break;
+        }
+        if (breakOnAcceleratedState && nsId == sId && isAcceleratedState[stateId(sId)]) {
+          sId = nsId;
+          pos += step;
+          hitAcceleratedState = true;
+          break;
+        }
+        sId = nsId;
+        pos += step;
+        continue;
+      }
+      if (WorkCounterConfig.ENABLED) {
+        WorkCounter.recordForwardDfaStep();
+      }
+      if (breakOnAcceleratedState && nsId == sId && isAcceleratedState[stateId(sId)]) {
+        sId = nsId;
+        pos += step;
+        hitAcceleratedState = true;
+        break;
+      }
+      sId = nsId;
+      pos += step;
+    }
+    if (pendingFailureTransitionIndex >= 0) {
+      pauseFailureTransition(pendingFailureTransitionIndex, sId);
+      pendingFailureTransitionIndex = -1;
+    }
+    utf8ScanPos = pos;
+    utf8ScanState = statesById[stateId(sId)];
+    utf8ScanMatched = matched;
+    utf8ScanMatchEnd = matchEnd;
+    utf8ScanContinue =
+        pos < textLen
+            && sId != 0
+            && (hitAcceleratedState
+                || (!(hasPositionDependentTransitions && pos + 1 >= posDepThreshold)
+                    && innerProbeState == INNER_PROBE_WAITING
+                    && pos >= innerProbeResumePos));
+    return null;
+  }
+
   /** Returns the cursor position in the high word and cached state offset in the low word. */
   private long scanCachedReverseLow(
       InputScanner text,
@@ -1324,6 +1508,9 @@ final class Dfa {
       int limit,
       int stateOffset,
       int maxInputUnits) {
+    if (stringText == null && text instanceof Utf8InputScanner utf8) {
+      return scanCachedReverseLowUtf8(utf8, pos, limit, stateOffset, maxInputUnits);
+    }
     int[] transitions = this.transitions;
     int[] lowClassMap = this.lowClassMap;
     while (pos > limit) {
@@ -1349,6 +1536,128 @@ final class Dfa {
       pos--;
     }
     return ((long) pos << 32) | (stateOffset & 0xffffffffL);
+  }
+
+  /** UTF-8 reverse scan over ASCII and valid 2-byte UTF-8 ({@code U+0080..U+07FF}). */
+  private long scanCachedReverseLowUtf8(
+      Utf8InputScanner utf8, int pos, int limit, int stateOffset, int maxInputUnits) {
+    byte[] bytes = utf8.bytes();
+    int base = utf8.offset();
+    int[] transitions = this.transitions;
+    int[] lowClassMap = this.lowClassMap;
+    while (pos > limit) {
+      byte last = bytes[base + pos - 1];
+      int cp;
+      int step;
+      if (last >= 0) {
+        cp = last;
+        step = 1;
+      } else if (last < (byte) 0xC0 && pos - 2 >= limit) {
+        byte lead = bytes[base + pos - 2];
+        if (lead < (byte) 0xC2 || lead > (byte) 0xDF) {
+          break;
+        }
+        cp = ((lead & 0x1F) << 6) | (last & 0x3F);
+        step = 2;
+      } else {
+        break;
+      }
+      int next = transitions[stateOffset + lowClassMap[cp]];
+      if (next <= 0) {
+        break;
+      }
+      if (WorkCounterConfig.ENABLED) {
+        if (maxInputUnits != Integer.MAX_VALUE) {
+          WorkCounter.record();
+        } else {
+          WorkCounter.recordReverseDfaStep();
+        }
+      }
+      stateOffset = next;
+      pos -= step;
+    }
+    return ((long) pos << 32) | (stateOffset & 0xffffffffL);
+  }
+
+  /**
+   * UTF-8 counterpart to {@link #scanCachedReverseMatches}: scans backward across ASCII and valid
+   * 2-byte UTF-8 ({@code U+0080..U+07FF}) while keeping {@code pos - step >= limit >= startLimit}.
+   */
+  @MaxBytecodeSize(
+      value = 390,
+      reason =
+          "Loop root: cached reverse-match DFA loop for UTF-8 ASCII + 2-byte sequences, compiled on"
+              + " its own so scanCachedReverseMatches stays within FreqInlineSize.")
+  private CachedReverseScan scanCachedReverseMatchesUtf8(
+      Utf8InputScanner utf8,
+      int pos,
+      int limit,
+      int stateOffset,
+      int maxInputUnits,
+      int startLimit,
+      boolean longest,
+      int matchStart,
+      boolean ambiguous) {
+    byte[] bytes = utf8.bytes();
+    int base = utf8.offset();
+    int[] transitions = this.transitions;
+    State[] statesById = this.statesById;
+    int[] lowClassMap = this.lowClassMap;
+    boolean needEndMatch = prog.anchorEnd();
+    boolean prefixProofs =
+        longest && hasUniversalPrefixStates && utf8.isCodePointBoundary(startLimit);
+    while (pos > limit) {
+      byte last = bytes[base + pos - 1];
+      int cp;
+      int step;
+      if (last >= 0) {
+        cp = last;
+        step = 1;
+      } else if (last < (byte) 0xC0 && pos - 2 >= limit) {
+        byte lead = bytes[base + pos - 2];
+        if (lead < (byte) 0xC2 || lead > (byte) 0xDF) {
+          break;
+        }
+        cp = ((lead & 0x1F) << 6) | (last & 0x3F);
+        step = 2;
+      } else {
+        break;
+      }
+      int next = transitions[stateOffset + lowClassMap[cp]];
+      if (next == 0) {
+        break;
+      }
+      if (WorkCounterConfig.ENABLED) {
+        if (maxInputUnits != Integer.MAX_VALUE) {
+          WorkCounter.record();
+        } else {
+          WorkCounter.recordReverseDfaStep();
+        }
+      }
+      if (next < 0) {
+        if (next == DEAD_TAG) {
+          break;
+        }
+        next = -next;
+        State state = statesById[stateId(next)];
+        if (state.isMatch()) {
+          int flags = state.flags;
+          if (prefixProofs && next != stateOffset && (flags & FLAG_UNIVERSAL_PREFIX) != 0) {
+            return new CachedReverseScan(pos - step, next, startLimit, ambiguous, true);
+          }
+          boolean beforeOnly =
+              (flags & (FLAG_MATCH_BEFORE | FLAG_MATCH_AFTER_DEFERRED)) == FLAG_MATCH_BEFORE;
+          int candidate = beforeOnly ? pos : pos - step;
+          if (!needEndMatch || candidate == startLimit) {
+            matchStart = matchStart >= 0 ? Math.min(matchStart, candidate) : candidate;
+            ambiguous |= (flags & FLAG_MATCH_AFTER_DEFERRED) != 0;
+          }
+        }
+      }
+      stateOffset = next;
+      pos -= step;
+    }
+    return new CachedReverseScan(pos, stateOffset, matchStart, ambiguous, false);
   }
 
   /**
@@ -1435,6 +1744,11 @@ final class Dfa {
   private SearchResult completeForwardSearch(SearchResult result, int pos, long startBackoff) {
     lastStartBackoff = startBackoff;
     return completeSearch(result, pos);
+  }
+
+  private SearchResult completeForwardSearch(
+      boolean matched, int matchEnd, int pos, long startBackoff) {
+    return completeForwardSearch(new SearchResult(matched, matchEnd), pos, startBackoff);
   }
 
   /**
@@ -1904,12 +2218,16 @@ final class Dfa {
     if (pos > 0) {
       int cp = text.codePointBefore(pos);
       boolean word = Nfa.isWordChar(cp);
-      index |= (word ? 4 : 0) | ((cp < 128 ? word : Nfa.isUnicodeWordChar(cp)) ? 8 : 0);
+      boolean unicodeWord =
+          cp < 128 ? word : (cp < LOW_LIMIT ? isLowUnicodeWordChar(cp) : Nfa.isUnicodeWordChar(cp));
+      index |= (word ? 4 : 0) | (unicodeWord ? 8 : 0);
     }
     if (pos < text.length()) {
       int cp = text.codePointAt(pos);
       boolean word = Nfa.isWordChar(cp);
-      index |= (word ? 16 : 0) | ((cp < 128 ? word : Nfa.isUnicodeWordChar(cp)) ? 32 : 0);
+      boolean unicodeWord =
+          cp < 128 ? word : (cp < LOW_LIMIT ? isLowUnicodeWordChar(cp) : Nfa.isUnicodeWordChar(cp));
+      index |= (word ? 16 : 0) | (unicodeWord ? 32 : 0);
     }
     return index;
   }
@@ -2667,13 +2985,13 @@ final class Dfa {
         matched = true;
         matchEnd = startPos;
         if (!longest && canStopAtFirstMatch(s, text, startPos, needEndMatch)) {
-          return completeForwardSearch(new SearchResult(true, startPos), pos, startBackoff);
+          return completeForwardSearch(true, startPos, pos, startBackoff);
         }
       }
     }
 
     if (s == deadState) {
-      return completeForwardSearch(new SearchResult(matched, matchEnd), pos, startBackoff);
+      return completeForwardSearch(matched, matchEnd, pos, startBackoff);
     }
 
     AcceleratorPolicy activePolicy = startAccelerationPolicy(text, s);
@@ -2736,7 +3054,7 @@ final class Dfa {
         }
         if (nextPos == -1) {
           pos = textLen;
-          return completeForwardSearch(new SearchResult(matched, matchEnd), pos, backoff);
+          return completeForwardSearch(matched, matchEnd, pos, backoff);
         }
         backoff =
             AdaptiveBackoff.recordSkip(
@@ -2768,12 +3086,12 @@ final class Dfa {
               matched = true;
               matchEnd = pos;
               if (!longest && canStopAtFirstMatch(s, text, pos, needEndMatch)) {
-                return completeForwardSearch(new SearchResult(true, pos), pos, backoff);
+                return completeForwardSearch(true, pos, pos, backoff);
               }
             }
           }
           if (s == deadState) {
-            return completeForwardSearch(new SearchResult(matched, matchEnd), pos, backoff);
+            return completeForwardSearch(matched, matchEnd, pos, backoff);
           }
         }
       }
@@ -2895,7 +3213,7 @@ final class Dfa {
                 (ns.flags & (FLAG_MATCH_BEFORE | FLAG_MATCH_AFTER_DEFERRED)) == FLAG_MATCH_BEFORE;
             int endPos = useBefore ? pos : pos + 1;
             if (!longest && ns.isHighestPriorityMatch) {
-              return completeForwardSearch(new SearchResult(true, endPos), pos, backoff);
+              return completeForwardSearch(true, endPos, pos, backoff);
             }
             matched = true;
             matchEnd = endPos;
@@ -2923,6 +3241,34 @@ final class Dfa {
       if (innerProbeState == INNER_PROBE_WAITING && pos >= innerProbeResumePos) {
         continue;
       }
+      if (stringText == null) {
+        SearchResult early =
+            scanCachedForwardUtf8(
+                text,
+                pos,
+                limit,
+                textLen,
+                posDepThreshold,
+                s,
+                needEndMatch,
+                longest,
+                breakOnAcceleratedState,
+                matched,
+                matchEnd,
+                backoff);
+        if (early != null) {
+          return early;
+        }
+        if (utf8ScanPos >= 0) {
+          pos = utf8ScanPos;
+          s = utf8ScanState;
+          matched = utf8ScanMatched;
+          matchEnd = utf8ScanMatchEnd;
+          if (utf8ScanContinue) {
+            continue;
+          }
+        }
+      }
       // Leave the fast loop for the general loop on non-ASCII or uncached transitions (nsId == 0).
       // Avoiding a transitionOrReset call on the outer fast-loop backedge keeps C2 from spilling
       // inner-loop state once any transition is built under Tier-3 profiling.
@@ -2943,7 +3289,7 @@ final class Dfa {
         }
         if (nextPos == -1) {
           pos = textLen;
-          return completeForwardSearch(new SearchResult(matched, matchEnd), pos, backoff);
+          return completeForwardSearch(matched, matchEnd, pos, backoff);
         }
         backoff =
             AdaptiveBackoff.recordSkip(
@@ -2970,12 +3316,12 @@ final class Dfa {
               matched = true;
               matchEnd = pos;
               if (!longest && canStopAtFirstMatch(s, text, pos, needEndMatch)) {
-                return completeForwardSearch(new SearchResult(true, pos), pos, backoff);
+                return completeForwardSearch(true, pos, pos, backoff);
               }
             }
           }
           if (s == deadState) {
-            return completeForwardSearch(new SearchResult(matched, matchEnd), pos, backoff);
+            return completeForwardSearch(matched, matchEnd, pos, backoff);
           }
         }
       }
@@ -3203,17 +3549,28 @@ final class Dfa {
       if (pos <= posDepThreshold) {
         if ((longest || needEndMatch) && s.isMatch()) {
           CachedReverseScan cursor =
-              scanCachedReverseMatches(
-                  text,
-                  stringText,
-                  pos,
-                  scanLimit,
-                  s.id * numClasses,
-                  maxInputUnits,
-                  startLimit,
-                  longest,
-                  matchStart,
-                  ambiguous);
+              stringText == null && text instanceof Utf8InputScanner utf8
+                  ? scanCachedReverseMatchesUtf8(
+                      utf8,
+                      pos,
+                      scanLimit,
+                      s.id * numClasses,
+                      maxInputUnits,
+                      startLimit,
+                      longest,
+                      matchStart,
+                      ambiguous)
+                  : scanCachedReverseMatches(
+                      text,
+                      stringText,
+                      pos,
+                      scanLimit,
+                      s.id * numClasses,
+                      maxInputUnits,
+                      startLimit,
+                      longest,
+                      matchStart,
+                      ambiguous);
           pos = cursor.pos();
           matchStart = cursor.matchStart();
           matched = matchStart >= 0;

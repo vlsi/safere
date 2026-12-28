@@ -3787,8 +3787,14 @@ public final class Pattern implements Serializable {
    * leading {@link CharClassScanInfo}; callers must not modify it.
    */
   // TODO(#98): Replace int[] with Guava ImmutableIntArray to get proper value semantics.
+  // lowBitmap is immutable precomputed membership metadata for 0x0000..0x07FF (null for ASCII).
   @SuppressWarnings("ArrayRecordComponent")
-  record CharClassMatchInfo(int[] ranges, long bitmap0, long bitmap1, boolean allowEmpty) {}
+  record CharClassMatchInfo(
+      int[] ranges, long bitmap0, long bitmap1, long[] lowBitmap, boolean allowEmpty) {
+    CharClassMatchInfo(int[] ranges, long bitmap0, long bitmap1, boolean allowEmpty) {
+      this(ranges, bitmap0, bitmap1, CharClassScanInfo.buildLowBitmap(ranges), allowEmpty);
+    }
+  }
 
   /**
    * Detects patterns that are structurally a single character class under a quantifier covering the

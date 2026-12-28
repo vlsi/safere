@@ -26,9 +26,9 @@ abstract class ByteSwarScan {
    * length. These cutoffs come from measurements of the original candidate filter and should be
    * rechecked when changing its verification costs.
    */
-  static final int MIN_FILTER_LENGTH = 64;
+  static final int MIN_FILTER_LENGTH = 16;
 
-  static final int FILTER_LENGTH_FACTOR = 40;
+  static final int FILTER_LENGTH_FACTOR = 8;
 
   static final int NON_ASCII_SKIP_MIN_LENGTH = 128;
 

@@ -1275,7 +1275,8 @@ public final class Matcher implements MatchResult {
 
   /**
    * UTF-8 counterpart to {@link #charClassMatchFastPath}: checks ASCII bytes against precomputed
-   * bitmaps and falls back to scalar decoding and range search only on non-ASCII bytes.
+   * bitmaps, 2-byte UTF-8 sequences ({@code U+0080..U+07FF}) against {@code lowBitmap}, and falls
+   * back to scalar decoding and range search only on 3/4-byte or malformed sequences.
    */
   private boolean charClassMatchUtf8FastPath(
       Utf8InputScanner utf8, Pattern.CharClassMatchInfo matchInfo) {
@@ -1286,37 +1287,52 @@ public final class Matcher implements MatchResult {
 
     long b0 = matchInfo.bitmap0();
     long b1 = matchInfo.bitmap1();
-    int[] ranges = matchInfo.ranges();
-    boolean asciiOnly = ranges[ranges.length - 1] < 0x80;
+    long[] lowBitmap = matchInfo.lowBitmap();
+    byte[] bytes = utf8.bytes();
+    int base = utf8.offset();
     int i = 0;
-    while (i < len) {
-      int ascii = utf8.asciiAt(i);
-      if (ascii >= 0) {
+    if (lowBitmap == null) {
+      while (i < len) {
         if (WorkCounterConfig.ENABLED) {
           WorkCounter.record();
         }
-        if (ascii < 64) {
-          if ((b0 & (1L << ascii)) == 0) {
-            return applyFailedMatchResult();
-          }
-        } else {
-          if ((b1 & (1L << (ascii - 64))) == 0) {
-            return applyFailedMatchResult();
-          }
-        }
-        i++;
-      } else if (asciiOnly) {
-        if (WorkCounterConfig.ENABLED) {
-          WorkCounter.record();
-        }
-        return applyFailedMatchResult();
-      } else {
-        long decoded = utf8.decodeForward(i);
-        if (!binarySearchRanges(ranges, InputScanner.codePoint(decoded))) {
+        byte b = bytes[base + i];
+        if (b < 0 || ((b < 64 ? b0 : b1) & (1L << b)) == 0) {
           return applyFailedMatchResult();
         }
-        i = InputScanner.position(decoded);
+        i++;
       }
+      return applyGroupZeroMatchResult(0, len);
+    }
+
+    int[] ranges = matchInfo.ranges();
+    while (i < len) {
+      if (WorkCounterConfig.ENABLED) {
+        WorkCounter.record();
+      }
+      byte b = bytes[base + i];
+      if (b >= 0) {
+        if (((b < 64 ? b0 : b1) & (1L << b)) == 0) {
+          return applyFailedMatchResult();
+        }
+        i++;
+        continue;
+      }
+      if (b >= (byte) 0xC2 && b <= (byte) 0xDF && i + 1 < len) {
+        byte nextByte = bytes[base + i + 1];
+        if (nextByte < (byte) 0xC0) {
+          if ((lowBitmap[b & 0x1F] & (1L << nextByte)) == 0) {
+            return applyFailedMatchResult();
+          }
+          i += 2;
+          continue;
+        }
+      }
+      long decoded = utf8.decodeForward(i);
+      if (!binarySearchRanges(ranges, InputScanner.codePoint(decoded))) {
+        return applyFailedMatchResult();
+      }
+      i = InputScanner.position(decoded);
     }
 
     return applyGroupZeroMatchResult(0, len);
@@ -1359,29 +1375,196 @@ public final class Matcher implements MatchResult {
     if (fromIndex > length) {
       return applyFailedMatchResult();
     }
+    long b0 = matchInfo.bitmap0();
+    long b1 = matchInfo.bitmap1();
+    long[] lowBitmap = matchInfo.lowBitmap();
+    byte[] bytes = scanner.bytes();
+    int base = scanner.offset();
+    if (lowBitmap != null && (b0 | b1) != 0) {
+      return repeatedMixedUnicodeCharClassFindUtf8(
+          scanner, bytes, base, length, matchInfo, fromIndex, b0, b1, lowBitmap);
+    }
+    int[] ranges = matchInfo.ranges();
+    int start = fromIndex;
+    int end = start;
+    if (!matchInfo.allowEmpty()) {
+      start = scanner.indexOfCodePointClass(ranges, b0, b1, lowBitmap, fromIndex, length);
+      if (start < 0) {
+        return applyFailedMatchResult();
+      }
+      end = advanceMatchedCodePointUtf8(scanner, bytes, base, start, length);
+    }
+    end =
+        lowBitmap == null
+            ? extendAsciiClassRunUtf8(bytes, base, end, length, b0, b1)
+            : extendUnicodeClassRunUtf8(
+                scanner, bytes, base, end, length, ranges, b0, b1, lowBitmap);
+    return applyGroupZeroMatchResult(start, end);
+  }
+
+  private static int advanceMatchedCodePointUtf8(
+      Utf8InputScanner scanner, byte[] bytes, int base, int start, int length) {
+    byte first = bytes[base + start];
+    if (first >= 0) {
+      return start + 1;
+    }
+    if (first >= (byte) 0xC2
+        && first <= (byte) 0xDF
+        && start + 1 < length
+        && bytes[base + start + 1] < (byte) 0xC0) {
+      return start + 2;
+    }
+    return InputScanner.position(scanner.decodeForward(start));
+  }
+
+  /**
+   * Single-pass UTF-8 find for a repeated class that matches both ASCII and non-ASCII code points
+   * (such as {@code \p{L}+}), avoiding per-word {@code indexOfCodePointClass} dispatch overhead.
+   */
+  @MaxBytecodeSize(
+      value = 390,
+      reason =
+          "Loop root: mixed ASCII + Unicode repeated character-class UTF-8 find, compiled on its"
+              + " own to avoid per-word scanner dispatch.")
+  private boolean repeatedMixedUnicodeCharClassFindUtf8(
+      Utf8InputScanner scanner,
+      byte[] bytes,
+      int base,
+      int length,
+      Pattern.CharClassMatchInfo matchInfo,
+      int fromIndex,
+      long b0,
+      long b1,
+      long[] lowBitmap) {
+    int[] ranges = matchInfo.ranges();
+    int pos = fromIndex;
     int start = fromIndex;
     if (!matchInfo.allowEmpty()) {
-      start =
-          scanner.indexOfCodePointClass(
-              matchInfo.ranges(), matchInfo.bitmap0(), matchInfo.bitmap1(), fromIndex, length);
+      start = -1;
+      while (pos < length) {
+        if (WorkCounterConfig.ENABLED) {
+          WorkCounter.record();
+        }
+        byte b = bytes[base + pos];
+        if (b >= 0) {
+          if (((b < 64 ? b0 : b1) & (1L << b)) != 0) {
+            start = pos;
+            pos++;
+            break;
+          }
+          pos++;
+          continue;
+        }
+        if (b >= (byte) 0xC2 && b <= (byte) 0xDF && pos + 1 < length) {
+          byte nextByte = bytes[base + pos + 1];
+          if (nextByte < (byte) 0xC0) {
+            if ((lowBitmap[b & 0x1F] & (1L << nextByte)) != 0) {
+              start = pos;
+              pos += 2;
+              break;
+            }
+            pos += 2;
+            continue;
+          }
+        }
+        long decoded = scanner.decodeForward(pos);
+        int nextPos = InputScanner.position(decoded);
+        if (binarySearchRanges(ranges, InputScanner.codePoint(decoded))) {
+          start = pos;
+          pos = nextPos;
+          break;
+        }
+        pos = nextPos;
+      }
       if (start < 0) {
         return applyFailedMatchResult();
       }
     }
-    int end = start;
+    while (pos < length) {
+      if (WorkCounterConfig.ENABLED) {
+        WorkCounter.record();
+      }
+      byte b = bytes[base + pos];
+      if (b >= 0) {
+        if (((b < 64 ? b0 : b1) & (1L << b)) == 0) {
+          break;
+        }
+        pos++;
+        continue;
+      }
+      if (b >= (byte) 0xC2 && b <= (byte) 0xDF && pos + 1 < length) {
+        byte nextByte = bytes[base + pos + 1];
+        if (nextByte < (byte) 0xC0) {
+          if ((lowBitmap[b & 0x1F] & (1L << nextByte)) == 0) {
+            break;
+          }
+          pos += 2;
+          continue;
+        }
+      }
+      long decoded = scanner.decodeForward(pos);
+      if (!binarySearchRanges(ranges, InputScanner.codePoint(decoded))) {
+        break;
+      }
+      pos = InputScanner.position(decoded);
+    }
+    return applyGroupZeroMatchResult(start, pos);
+  }
+
+  private static int extendAsciiClassRunUtf8(
+      byte[] bytes, int base, int end, int length, long b0, long b1) {
     while (end < length) {
       if (WorkCounterConfig.ENABLED) {
         WorkCounter.record();
       }
-      int ascii = scanner.asciiAt(end);
-      long decoded = ascii < 0 ? scanner.decodeForward(end) : 0;
-      int cp = ascii < 0 ? InputScanner.codePoint(decoded) : ascii;
-      if (!charClassContains(matchInfo.ranges(), matchInfo.bitmap0(), matchInfo.bitmap1(), cp)) {
+      byte b = bytes[base + end];
+      if (b < 0 || ((b < 64 ? b0 : b1) & (1L << b)) == 0) {
         break;
       }
-      end = ascii < 0 ? InputScanner.position(decoded) : end + 1;
+      end++;
     }
-    return applyGroupZeroMatchResult(start, end);
+    return end;
+  }
+
+  private static int extendUnicodeClassRunUtf8(
+      Utf8InputScanner scanner,
+      byte[] bytes,
+      int base,
+      int end,
+      int length,
+      int[] ranges,
+      long b0,
+      long b1,
+      long[] lowBitmap) {
+    while (end < length) {
+      if (WorkCounterConfig.ENABLED) {
+        WorkCounter.record();
+      }
+      byte b = bytes[base + end];
+      if (b >= 0) {
+        if (((b < 64 ? b0 : b1) & (1L << b)) == 0) {
+          break;
+        }
+        end++;
+        continue;
+      }
+      if (b >= (byte) 0xC2 && b <= (byte) 0xDF && end + 1 < length) {
+        byte nextByte = bytes[base + end + 1];
+        if (nextByte < (byte) 0xC0) {
+          if ((lowBitmap[b & 0x1F] & (1L << nextByte)) == 0) {
+            break;
+          }
+          end += 2;
+          continue;
+        }
+      }
+      long decoded = scanner.decodeForward(end);
+      if (!binarySearchRanges(ranges, InputScanner.codePoint(decoded))) {
+        break;
+      }
+      end = InputScanner.position(decoded);
+    }
+    return end;
   }
 
   private boolean literalRegionMatches(String literal, int offset, int length) {

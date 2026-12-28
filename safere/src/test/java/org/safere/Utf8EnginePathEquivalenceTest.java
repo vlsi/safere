@@ -611,4 +611,123 @@ class Utf8EnginePathEquivalenceTest {
       return start < 0 ? this : new GroupTrace(value, start + delta, end + delta);
     }
   }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "\\p{L}+",
+        "\\p{L}*",
+        "[А-Яа-я]+",
+        "[А-Я][а-я]{4,}",
+        "\\p{L}{5,}",
+        "\\p{L}{3,8}",
+        "(?U)\\b\\p{L}{5,}\\b",
+        "\\p{L}+\\s+\\p{L}+",
+        "\\p{L}{20,}",
+        "\\p{L}+$",
+        "\\p{L}+\\z",
+        "(?m)^\\p{L}+$",
+        "# [A-Z][0-9]{2}",
+      })
+  void cyrillicAndTwoByteUtf8PatternsMatchStringOracleAndGenericPaths(String regex) {
+    EnginePathOptions nfaOnly =
+        EnginePathOptions.builder()
+            .charClassMatchFastPaths(false)
+            .literalFastPaths(false)
+            .startAcceleration(false)
+            .shiftDfa(false)
+            .startRegister(false)
+            .dfa(false)
+            .reverseDfa(false)
+            .onePass(false)
+            .bitState(false)
+            .build();
+    Pattern canonical = Pattern.compile(regex);
+    Pattern nfa = Pattern.compile(regex, 0, nfaOnly);
+    List<String> inputs =
+        List.of(
+            "Привет мир, программирование и алгоритмы!\nМосква 123\r\nСанкт-Петербург",
+            "αβγδε ΑΒΓΔΕ café naïve שלום مرحبا \u0080\u07FF\u0800",
+            "😀 Привет 🚀 программирование 東 Мир",
+            "x = a + b  # E01\ny = c + d  # ok",
+            "Приве",
+            "");
+    for (String input : inputs) {
+      assertThat(trace(canonical, input))
+          .as("canonical vs NFA /%s/ on %s", regex, input)
+          .isEqualTo(trace(nfa, input));
+      // Nullable empty-match stepping differs across supplementary chars (UTF-16 units vs UTF-8
+      // scalars); compare against the String oracle on BMP inputs and all non-nullable patterns.
+      if (!regex.equals("\\p{L}*") || input.codePoints().allMatch(cp -> cp <= 0xFFFF)) {
+        assertThat(trace(canonical, input))
+            .as("canonical vs String /%s/ on %s", regex, input)
+            .isEqualTo(stringOracleTrace(canonical, input));
+      }
+
+      byte[] raw = ("é\n" + input + "\nЯ").getBytes(UTF_8);
+      int off = "é\n".getBytes(UTF_8).length;
+      int len = input.getBytes(UTF_8).length;
+      Utf8Input view = Utf8Input.validated(raw, off, len);
+      assertThat(canonical.matcher(view).matches())
+          .as("matches() /%s/ on %s", regex, input)
+          .isEqualTo(canonical.matcher(input).matches());
+
+      List<Integer> bounds = regionBoundaries(input);
+      if (bounds.size() >= 3) {
+        int rStart = bounds.get(1);
+        int rEnd = bounds.get(bounds.size() - 2);
+        if (rStart <= rEnd) {
+          assertThat(regionTrace(canonical, view, rStart, rEnd))
+              .as("region [%d, %d) /%s/ on %s", rStart, rEnd, regex, input)
+              .isEqualTo(regionTrace(nfa, view, rStart, rEnd));
+        }
+      }
+    }
+  }
+
+  @Test
+  void malformedTrustedUtf8BytesStayMonotonicAndAgreeWithNfa() {
+    EnginePathOptions nfaOnly =
+        EnginePathOptions.builder()
+            .charClassMatchFastPaths(false)
+            .startAcceleration(false)
+            .shiftDfa(false)
+            .startRegister(false)
+            .dfa(false)
+            .reverseDfa(false)
+            .onePass(false)
+            .bitState(false)
+            .build();
+    byte[] malformed =
+        new byte[] {
+          (byte) 0xD0,
+          (byte) 0x9F, // П
+          (byte) 0xD1,
+          (byte) 0x80, // р
+          (byte) 0xC0,
+          (byte) 0x80, // overlong
+          (byte) 0xD0,
+          'a', // truncated lead + ASCII
+          (byte) 0x80, // orphaned continuation
+          (byte) 0xD0,
+          (byte) 0x90,
+          (byte) 0xD0,
+          (byte) 0xB1,
+          (byte) 0xD0,
+          (byte) 0xB2, // Абв
+          (byte) 0xD0 // truncated at EOF
+        };
+    Utf8Input trusted = Utf8Input.trusted(malformed);
+    for (String regex :
+        List.of("\\p{L}+", "[А-Яа-я]+", "\\p{L}{2,}", "(?U)\\b\\p{L}+\\b", "\\p{L}+$")) {
+      Pattern canonical = Pattern.compile(regex);
+      Pattern nfa = Pattern.compile(regex, 0, nfaOnly);
+      assertThat(trace(canonical, trusted))
+          .as("malformed trusted /%s/", regex)
+          .isEqualTo(trace(nfa, trusted));
+      assertThat(canonical.matcher(trusted).matches())
+          .as("malformed trusted matches /%s/", regex)
+          .isEqualTo(nfa.matcher(trusted).matches());
+    }
+  }
 }

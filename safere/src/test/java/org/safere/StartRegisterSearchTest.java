@@ -858,6 +858,25 @@ class StartRegisterSearchTest {
     assertThat(tally.answered).isGreaterThan(0);
   }
 
+  @Test
+  void utf8TwoBytePatternsAgreeWithReverseDfaAndAnswerDirectly() {
+    Tally tally = new Tally();
+    String cyrillic =
+        "Привет мир, программирование и алгоритмы! Москва, Санкт-Петербург — тест \u0080\u07FF "
+            + "café αβγδ 東 😀 приветствие ";
+    for (String regex :
+        List.of(
+            "\\p{L}{5,}",
+            "\\p{L}{3,8}",
+            "(?U)\\b\\p{L}{5,}\\b",
+            "[А-Я][а-я]{4,}",
+            "\\p{L}+\\s+\\p{L}+",
+            "[\\u0080-\\u07FF]{2,}")) {
+      assertAgrees(regex, 0, cyrillic, tally);
+    }
+    assertThat(tally.answeredFraction()).isGreaterThan(0.9);
+  }
+
   private static List<Long> matches(Matcher matcher) {
     List<Long> matches = new ArrayList<>();
     while (matcher.find()) {

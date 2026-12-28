@@ -284,6 +284,40 @@ sealed interface CharClassScanInfo {
     return false;
   }
 
+  /**
+   * Builds a compact 256-byte membership bitmap covering code points {@code 0..Dfa.LOW_LIMIT - 1}
+   * ({@code 0x0000..0x07FF}), or returns {@code null} when {@code ranges} contains only ASCII code
+   * points. For a valid 2-byte UTF-8 sequence {@code (b0, b1)}, word {@code b0 & 0x1F} and bit
+   * {@code 1L << b1} directly test membership without assembling the code point.
+   */
+  static long[] buildLowBitmap(int[] ranges) {
+    if (ranges == null || ranges.length == 0 || ranges[ranges.length - 1] < 0x80) {
+      return null;
+    }
+    long[] bits = new long[Dfa.LOW_LIMIT / Long.SIZE];
+    for (int i = 0; i < ranges.length && ranges[i] < Dfa.LOW_LIMIT; i += 2) {
+      int lo = Math.max(0, ranges[i]);
+      int hi = Math.min(ranges[i + 1], Dfa.LOW_LIMIT - 1);
+      if (lo > hi) {
+        continue;
+      }
+      int startWord = lo >>> 6;
+      int endWord = hi >>> 6;
+      long startMask = -1L << lo;
+      long endMask = -1L >>> ~hi;
+      if (startWord == endWord) {
+        bits[startWord] |= startMask & endMask;
+      } else {
+        bits[startWord] |= startMask;
+        for (int w = startWord + 1; w < endWord; w++) {
+          bits[w] = -1L;
+        }
+        bits[endWord] |= endMask;
+      }
+    }
+    return bits;
+  }
+
   static int[] buildRangesFromBitmaps(long b0, long b1) {
     int[] temp = new int[128 * 2];
     int rangeCount = 0;

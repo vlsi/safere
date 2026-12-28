@@ -716,13 +716,23 @@ sealed interface Utf8StartAccelerator {
     }
   }
 
-  // nonAsciiUtf8 is an internal precomputed UTF-8 byte sequence, never mutated or exposed.
+  // nonAsciiUtf8 and lowBitmap are internal precomputed immutable metadata, never mutated or
+  // exposed.
   @SuppressWarnings("ArrayRecordComponent")
-  record CharClass(CharClassScanInfo scanInfo, byte[] nonAsciiUtf8)
+  record CharClass(CharClassScanInfo scanInfo, byte[] nonAsciiUtf8, long[] lowBitmap)
       implements Utf8StartAccelerator {
 
     CharClass(CharClassScanInfo scanInfo) {
       this(scanInfo, nonAsciiUtf8(scanInfo));
+    }
+
+    private CharClass(CharClassScanInfo scanInfo, byte[] nonAsciiUtf8) {
+      this(
+          scanInfo,
+          nonAsciiUtf8,
+          nonAsciiUtf8 != null || scanInfo == null || scanInfo.isAscii()
+              ? null
+              : CharClassScanInfo.buildLowBitmap(scanInfo.ranges()));
     }
 
     private static byte[] nonAsciiUtf8(CharClassScanInfo scanInfo) {
@@ -767,7 +777,7 @@ sealed interface Utf8StartAccelerator {
         }
       }
       return scanner.indexOfCodePointClass(
-          info.ranges(), info.bitmap0(), info.bitmap1(), fromIndex, scanner.length());
+          info.ranges(), info.bitmap0(), info.bitmap1(), lowBitmap, fromIndex, scanner.length());
     }
 
     /**

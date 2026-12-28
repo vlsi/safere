@@ -338,6 +338,11 @@ final class Utf8InputScanner extends ByteSwarScan implements InputScanner {
 
   @Override
   public int indexOfCodePointClass(int[] ranges, long bitmap0, long bitmap1, int start, int limit) {
+    return indexOfCodePointClass(ranges, bitmap0, bitmap1, null, start, limit);
+  }
+
+  int indexOfCodePointClass(
+      int[] ranges, long bitmap0, long bitmap1, long[] lowBitmap, int start, int limit) {
     int position = Math.max(0, start);
     int scanLen = Math.min(length, limit);
     if (position >= scanLen) {
@@ -378,8 +383,14 @@ final class Utf8InputScanner extends ByteSwarScan implements InputScanner {
         return asciiResult;
       }
       if (bitmap0 == 0 && bitmap1 == 0) {
-        return indexOfNonAsciiCodePointClass(ranges, position, scanLen);
+        return lowBitmap != null
+            ? indexOfNonAsciiCodePointClass(ranges, lowBitmap, position, scanLen)
+            : indexOfNonAsciiCodePointClass(ranges, position, scanLen);
       }
+    }
+    if (lowBitmap != null) {
+      return indexOfCodePointClassWithLowBitmap(
+          ranges, bitmap0, bitmap1, lowBitmap, position, scanLen);
     }
     while (position < scanLen) {
       int codePointPosition = position;
@@ -395,6 +406,42 @@ final class Utf8InputScanner extends ByteSwarScan implements InputScanner {
         position = InputScanner.position(decoded);
       }
       if (InputScanner.classContains(ranges, bitmap0, bitmap1, codePoint)) {
+        return codePointPosition < scanLen ? codePointPosition : -1;
+      }
+    }
+    return -1;
+  }
+
+  private int indexOfCodePointClassWithLowBitmap(
+      int[] ranges, long bitmap0, long bitmap1, long[] lowBitmap, int position, int scanLen) {
+    byte[] buf = this.bytes;
+    int base = this.offset;
+    while (position < scanLen) {
+      if (WorkCounterConfig.ENABLED) {
+        WorkCounter.record();
+      }
+      byte b0 = buf[base + position];
+      if (b0 >= 0) {
+        if (((b0 < 64 ? bitmap0 : bitmap1) & (1L << b0)) != 0) {
+          return position;
+        }
+        position++;
+        continue;
+      }
+      if (b0 >= (byte) 0xC2 && b0 <= (byte) 0xDF && position + 1 < scanLen) {
+        byte b1 = buf[base + position + 1];
+        if (b1 < (byte) 0xC0) {
+          if ((lowBitmap[b0 & 0x1F] & (1L << b1)) != 0) {
+            return position;
+          }
+          position += 2;
+          continue;
+        }
+      }
+      int codePointPosition = position;
+      long decoded = decodeForward(position);
+      position = InputScanner.position(decoded);
+      if (InputScanner.classContains(ranges, bitmap0, bitmap1, InputScanner.codePoint(decoded))) {
         return codePointPosition < scanLen ? codePointPosition : -1;
       }
     }
@@ -562,6 +609,42 @@ final class Utf8InputScanner extends ByteSwarScan implements InputScanner {
     return true;
   }
 
+  private int indexOfNonAsciiCodePointClass(
+      int[] ranges, long[] lowBitmap, int start, int scanLen) {
+    byte[] buf = this.bytes;
+    int base = this.offset;
+    int position = start;
+    int wordEnd = scanLen - Long.BYTES;
+    while (position < scanLen) {
+      byte b0 = buf[base + position];
+      if (b0 >= 0) {
+        position++;
+        while (position <= wordEnd
+            && ((long) LONG_VIEW.get(buf, base + position) & BYTE_HIGH_BITS) == 0) {
+          position += Long.BYTES;
+        }
+        continue;
+      }
+      if (b0 >= (byte) 0xC2 && b0 <= (byte) 0xDF && position + 1 < scanLen) {
+        byte b1 = buf[base + position + 1];
+        if (b1 < (byte) 0xC0) {
+          if ((lowBitmap[b0 & 0x1F] & (1L << b1)) != 0) {
+            return position;
+          }
+          position += 2;
+          continue;
+        }
+      }
+      int codePointPosition = position;
+      long decoded = decodeForward(position);
+      position = InputScanner.position(decoded);
+      if (InputScanner.classContains(ranges, 0, 0, InputScanner.codePoint(decoded))) {
+        return codePointPosition < scanLen ? codePointPosition : -1;
+      }
+    }
+    return -1;
+  }
+
   private int indexOfNonAsciiCodePointClass(int[] ranges, int start, int scanLen) {
     int position = start;
     int wordEnd = scanLen - Long.BYTES;
@@ -599,7 +682,7 @@ final class Utf8InputScanner extends ByteSwarScan implements InputScanner {
     }
     if (!WorkCounterConfig.ENABLED) {
       if (literal.length == 1) {
-        return indexOfByte(literal[0], start);
+        return scanByte(length, literal[0], start);
       }
       if (shifts != null) {
         // Both searches beat the linear scan, but they win over different ranges. The skip loop
@@ -663,7 +746,7 @@ final class Utf8InputScanner extends ByteSwarScan implements InputScanner {
     long work = 0;
     long workLimit = WorkLimit.forRemaining(remaining(start));
     while (searchFrom < scanEnd) {
-      int hit = ByteSwarScan.indexOfByte(bytes, offset, scanEnd, literal[anchorOffset], searchFrom);
+      int hit = scanByte(scanEnd, literal[anchorOffset], searchFrom);
       if (hit < 0) {
         return -1;
       }
@@ -996,6 +1079,12 @@ final class Utf8InputScanner extends ByteSwarScan implements InputScanner {
     if (last < 0x80) {
       return InputScanner.decoded(last, pos - 1);
     }
+    if (pos >= 2 && (last & 0xC0) == 0x80) {
+      int lead = unsignedByteAt(pos - 2);
+      if (lead >= 0xC2 && lead <= 0xDF) {
+        return InputScanner.decoded(((lead & 0x1F) << 6) | (last & 0x3F), pos - 2);
+      }
+    }
     int earliest = Math.max(0, pos - 4);
     for (int start = pos - 2; start >= earliest; start--) {
       long decoded = decodeForward(start);
@@ -1011,7 +1100,7 @@ final class Utf8InputScanner extends ByteSwarScan implements InputScanner {
     if (pos < 0 || pos > length) {
       return false;
     }
-    if (pos == 0 || pos == length) {
+    if (pos == 0 || pos == length || bytes[offset + pos] >= (byte) 0xC0) {
       return true;
     }
     int earliest = Math.max(0, pos - 3);
